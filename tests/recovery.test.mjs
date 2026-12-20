@@ -167,6 +167,39 @@ test("save keeps Codex flag values and strips replay selectors, prompt and arbit
   ]);
 });
 
+test("manual history starts at the newest save while login still restores the pre-boot panes", (t) => {
+  const s = sandbox(t);
+  const recent = new Date().toISOString();
+  const file = "checkpoint-" + recent.replace(/[:.]/g, "-") + ".json";
+  const snapshot = { savedAt: recent, panes: [{ ...pane, resume: ["codex", "resume", previous] }] };
+  s.put(file, snapshot);
+  s.put("checkpoint-broken.json", "{");
+  // An interrupted save left latest.json behind the newest dated file.
+  const history = s.run({}, "checkpoints", "--json").json;
+  assert.deepEqual(history, [
+    { file: join(s.state, file), savedAt: recent, panes: 1, beforeBoot: false },
+    { file: join(s.state, dated), savedAt, panes: 1, beforeBoot: true },
+  ]);
+  assert.equal(existsSync(join(s.state, "open-since-boot.json")), false);
+  s.put("latest.json", snapshot);
+  assert.deepEqual(s.run({}, "checkpoints", "--json").json, history);
+  assert.equal(s.restore({}, history[0].file).json.savedAt, recent);
+  assert.equal(s.restore().json.savedAt, savedAt);
+  assert.deepEqual(s.calls(), []);
+  assert.equal(s.run({}, "autorestore").code, 0);
+  assert.ok(s.calls()[0].at(-1).includes(current));
+});
+
+test("history pins a mirror-only save and keeps the preview stable across autosaves", (t) => {
+  const s = sandbox(t);
+  s.put(dated, "{");
+  const [entry] = s.run({}, "checkpoints", "--json").json;
+  assert.equal(entry.file, join(s.state, dated));
+  s.put("latest.json", { savedAt: new Date().toISOString(), panes: [pane] });
+  assert.equal(s.restore({}, entry.file).json.savedAt, savedAt);
+  assert.deepEqual(s.calls(), []);
+});
+
 test("invalid latest and broken dated snapshots are bypassed and a new save repairs latest", (t) => {
   const s = sandbox(t);
   s.put("latest.json", "{");

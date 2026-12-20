@@ -142,6 +142,24 @@ struct CheckpointStatus: Decodable {
     let saveHeld: String?
 }
 
+struct CheckpointSummary: Decodable, Identifiable {
+    let file: String
+    let savedAt: String
+    let panes: Int
+    let beforeBoot: Bool
+    var id: String { file }
+    var day: Date { Calendar.current.startOfDay(for: parseDate(savedAt) ?? .distantPast) }
+    var label: String {
+        guard let date = parseDate(savedAt) else { return savedAt }
+        let dayLabel = Calendar.current.isDateInToday(date) ? "Today" : date.formatted(.dateTime.month().day())
+        return "\(dayLabel), \(date.formatted(date: .omitted, time: .shortened)) · \(panes) \(panes == 1 ? "pane" : "panes")"
+    }
+}
+
+enum CheckpointSelection {
+    case latest, login, saved(String)
+}
+
 struct PlanItem: Decodable, Identifiable {
     var id: String {
         listID ?? [blockId ?? "", sessionLabel, windowLabel, command].joined(separator: "\u{0}")
@@ -273,16 +291,18 @@ final class CheckpointModel: ObservableObject {
 
     @Published var status: CheckpointStatus?
     @Published var plan: RestoreResult?
+    @Published private(set) var checkpoints: [CheckpointSummary] = []
+    private var selection: CheckpointSelection = .latest
     @Published var planError: String?
     @Published var lastMessage: String?
     @Published private var busyCount = 0
     var isBusy: Bool { busyCount > 0 }
     private var mutatingOperationInFlight = false
+    private var manualOpenPending = false
     private var waitingForAutoRestore = false
     private var statusGeneration = 0
     private var appliedStatusGeneration = 0
     private var planGeneration = 0
-    private var appliedPlanGeneration = 0
     @Published var autoSaveEnabled = BackgroundAgent.isEnabled(autoSaveLabel)
     @Published var autoRestoreEnabled = BackgroundAgent.isEnabled(autoRestoreLabel)
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
@@ -374,10 +394,13 @@ final class CheckpointModel: ObservableObject {
     }
 
     private func offerRestoreIfAnythingLeft() async {
-        await loadPlan()
+        // A manual preview takes precedence over the launch-time suggestion.
+        guard restoreWindow == nil else { return }
+        await loadPlan(.login)
+        guard restoreWindow == nil else { return }
         // Rex may have brought every conversation back itself: then there is nothing to ask.
         guard pendingCount > 0 || failedCount > 0 || planError != nil else { return }
-        showRestoreWindow()
+        presentRestoreWindow()
     }
 
     private func finishWaitingForAutoRestore() async {
@@ -534,10 +557,18 @@ final class CheckpointModel: ObservableObject {
         }
     }
 
+    private func finishMutation() {
+        mutatingOperationInFlight = false
+        if manualOpenPending {
+            manualOpenPending = false
+            if restoreWindow?.isVisible == true { showRestoreWindow() }
+        }
+    }
+
     func saveNow(force: Bool = false) async {
         guard !mutatingOperationInFlight else { return }
         mutatingOperationInFlight = true
-        defer { mutatingOperationInFlight = false }
+        defer { finishMutation() }
         await withBusy {
             let result = await runProcess(runnerPath, force ? ["save", "--force"] : ["save"])
             let text = result.code == 0
@@ -549,15 +580,35 @@ final class CheckpointModel: ObservableObject {
         }
     }
 
-    func loadPlan() async {
-        // Overlapping plan loads can finish out of order. Apply a result (or error)
-        // unless a newer generation was already applied.
+    func loadPlan(_ requested: CheckpointSelection? = nil) async {
+        if let requested { selection = requested }
         planGeneration += 1
         let generation = planGeneration
+        plan = nil
+        planError = nil
         await withBusy {
-            let result = await runCheckpointJSON(RestoreResult.self, ["restore"])
-            guard generation > appliedPlanGeneration else { return }
-            appliedPlanGeneration = generation
+            let history = await runCheckpointJSON([CheckpointSummary].self, ["checkpoints"])
+            guard generation == planGeneration else { return }
+            switch history {
+            case .success(let entries): checkpoints = entries
+            case .failure(let error):
+                checkpoints = []
+                planError = error.localizedDescription
+                return
+            }
+            var arguments = ["restore"]
+            switch selection {
+            case .latest:
+                guard let newest = checkpoints.first else {
+                    planError = "No checkpoints yet. Choose Save Now in the menu bar to create one."
+                    return
+                }
+                arguments.append(newest.file)
+            case .saved(let file): arguments.append(file)
+            case .login: break // Keep the CLI's pre-boot recovery default.
+            }
+            let result = await runCheckpointJSON(RestoreResult.self, arguments)
+            guard generation == planGeneration else { return }
             switch result {
             case .success(let value):
                 plan = value
@@ -572,10 +623,9 @@ final class CheckpointModel: ObservableObject {
     func applyRestore(reopenClosed: Bool = false) async {
         guard !mutatingOperationInFlight, let file = plan?.file else { return }
         mutatingOperationInFlight = true
-        defer { mutatingOperationInFlight = false }
+        defer { finishMutation() }
         // Discard any pre-apply loadPlan() still in flight; this method reloads the plan on completion.
         planGeneration += 1
-        appliedPlanGeneration = planGeneration
         await withBusy {
             await openRexIfClosed()
             switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
@@ -623,6 +673,24 @@ final class CheckpointModel: ObservableObject {
     }
 
     func showRestoreWindow() {
+        planGeneration += 1
+        plan = nil
+        planError = nil
+        presentRestoreWindow()
+        guard !mutatingOperationInFlight else {
+            manualOpenPending = true
+            return
+        }
+        Task {
+            await withBusy {
+                await openRexIfClosed()
+                guard !mutatingOperationInFlight else { return }
+                await loadPlan(.latest)
+            }
+        }
+    }
+
+    private func presentRestoreWindow() {
         if restoreWindow == nil {
             let window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 760, height: 520),
@@ -638,14 +706,6 @@ final class CheckpointModel: ObservableObject {
         }
         NSApp.activate(ignoringOtherApps: true)
         restoreWindow?.makeKeyAndOrderFront(nil)
-        guard !mutatingOperationInFlight else { return }
-        Task {
-            await withBusy {
-                await openRexIfClosed()
-                guard !mutatingOperationInFlight else { return }
-                await loadPlan()
-            }
-        }
     }
 }
 
@@ -672,9 +732,61 @@ struct RestoreView: View {
         .frame(minWidth: 560, minHeight: 360)
     }
 
+    private var checkpointTitle: String {
+        guard let plan = model.plan else { return model.isBusy ? "Loading checkpoints…" : "Choose a checkpoint" }
+        guard let entry = model.checkpoints.first(where: { $0.file == plan.file }) else {
+            return "Checkpoint from \(describe(parseDate(plan.savedAt)))"
+        }
+        if entry.file == model.checkpoints.first?.file { return "Latest · \(entry.label)" }
+        if entry.file == model.checkpoints.first(where: { $0.beforeBoot })?.file { return "Before reboot · \(entry.label)" }
+        return entry.label
+    }
+
+    private func choice(_ entry: CheckpointSummary, prefix: String = "") -> some View {
+        Button {
+            Task { await model.loadPlan(entry.file == model.checkpoints.first?.file ? .latest : .saved(entry.file)) }
+        } label: {
+            if entry.file == model.plan?.file {
+                Label(prefix + entry.label, systemImage: "checkmark")
+            } else {
+                Text(prefix + entry.label)
+            }
+        }
+    }
+
+    private var checkpointMenu: some View {
+        let newest = model.checkpoints.first
+        let recovery = model.checkpoints.first(where: { $0.beforeBoot })
+        let others = model.checkpoints.filter { $0.file != newest?.file && $0.file != recovery?.file }
+        let days = Dictionary(grouping: others.dropFirst(5), by: \.day)
+        return Menu {
+            if let newest { choice(newest, prefix: "Latest · ") }
+            if let recovery, recovery.file != newest?.file { choice(recovery, prefix: "Before reboot · ") }
+            if !others.isEmpty {
+                Divider()
+                ForEach(others.prefix(5)) { choice($0) }
+            }
+            if !days.isEmpty {
+                Divider()
+                ForEach(days.keys.sorted(by: >), id: \.self) { day in
+                    Menu("More from \(day.formatted(.dateTime.month(.wide).day()))") {
+                        ForEach(days[day] ?? []) { choice($0) }
+                    }
+                }
+            }
+        } label: {
+            Text(checkpointTitle).font(.headline)
+        }
+        .fixedSize()
+        .disabled(model.isBusy || model.checkpoints.isEmpty)
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Checkpoint from \(describe(parseDate(model.plan?.savedAt)))").font(.headline)
+            HStack {
+                Text("Checkpoint").font(.headline)
+                checkpointMenu
+            }
             Text("Panes already running their agent are skipped. Missing tabs are recreated.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)

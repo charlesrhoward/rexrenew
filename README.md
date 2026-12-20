@@ -26,7 +26,7 @@ Nothing was sent. Add --apply to run these.
 
 - **Saves on a schedule.** A LaunchAgent records every pane every 15 minutes. If nothing changed, it writes nothing.
 - **Doesn't let a bad moment replace a good save.** A pane Rex stops listing while its program is still running on that pane's terminal stays in the save. If the Rex server restarted and most agent panes are gone or back to bare shells, the save is held and the last one stands for 20 minutes, so you can still restore it (with a save every 15 minutes, the first two auto-saves after the restart are held; restoring the panes lifts the hold at the next save). The menu shows the hold with a **Save Anyway** button; `rexurrect save --force` does the same. Tabs you close while Rex keeps running are saved as closed straight away. Telling the two apart needs `rex whoami --json` to report when the server started (Rex 1.0 does); without it nothing is held.
-- **Restores the right checkpoint.** It restores the last checkpoint saved *before* the reboot, so an auto-save of your empty shells after boot can't overwrite it.
+- **Restores the right checkpoint.** Opening Restore Panes shows the latest save. Recovery at login uses the last checkpoint saved *before* the reboot, so an auto-save of empty shells after boot can't replace it.
 - **Resumes each conversation, not just the program.**
   - Claude and Kimi: Rex's own resume record, minus the original prompt, so the agent isn't sent it twice.
     A Claude started before Rex's hook was installed has no record; its conversation ID comes from Claude's own session file if the process start time matches. Otherwise select the conversation manually. Rexurrect also skips older Claude relaunch commands that could repeat a prompt.
@@ -91,12 +91,15 @@ Excluded panes are never saved and never typed into. Exclusions apply to the ori
 | `rexurrect restore` | Dry run of the restore |
 | `rexurrect restore --apply` | Type the resume commands into the panes |
 | `rexurrect show [FILE]` | Print a checkpoint |
+| `rexurrect checkpoints` | List readable checkpoints newest first, with pane counts and dated paths |
 | `rexurrect status` | Last save, boot time, and which checkpoint a restore would use |
 | `rexurrect autorestore` | Right after a boot: open Rex, wait, restore once (used by `--auto-restore`) |
 | `rexurrect update` | Pull the latest rexurrect and reinstall what changed |
 | `rexurrect version` | Installed commit, app or CLI, and the checkout it came from |
 
-After a reboot, click **Rexurrect** in the Dock and press **Resume**.
+Click **Rexurrect** in the Dock or choose **Restore Panes…** in the menu bar to preview the latest save. Use the **Checkpoint** menu to pick **Before reboot** or an earlier save by date. **Refresh** follows the newest save when **Latest** is selected and keeps a specific older selection otherwise. **Resume** uses the file you previewed, even if another save arrives.
+
+The recovery window that appears automatically after a reboot, Restore at Login and `rexurrect restore` without a file still prefer the last save before the reboot.
 
 Checkpoints are kept in `~/.local/state/rexurrect/`. Anything older than 14 days is pruned, but the newest 50 are always kept.
 

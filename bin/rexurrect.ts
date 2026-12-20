@@ -6,6 +6,7 @@
  *   rexurrect save                 record every pane (default command)
  *   rexurrect save --force         also accept a save that loses most agent panes at once
  *   rexurrect show [FILE]          print a saved checkpoint
+ *   rexurrect checkpoints          list readable checkpoints, newest first
  *   rexurrect restore [FILE]       dry run: print what restore would do
  *   rexurrect restore [FILE] --apply   type the resume commands into the panes
  *   rexurrect status               last save, boot time, and the checkpoint restore would use
@@ -1296,6 +1297,27 @@ const defaultRestoreFile = (): string => {
   return latest && restoreFile === LATEST ? ensureDatedCopy(latest) : restoreFile;
 };
 
+/** Manual picker only. Return dated files so a later autosave can't change a preview. */
+const checkpointHistory = () => {
+  const boot = bootTime().getTime();
+  const entries = new Map<number, { file: string; savedAt: string; panes: number; beforeBoot: boolean }>();
+  const add = (file: string, saved: Checkpoint) => {
+    const time = Date.parse(saved.savedAt);
+    if (!entries.has(time)) {
+      entries.set(time, { file, savedAt: saved.savedAt, panes: saved.panes.length, beforeBoot: time < boot });
+    }
+  };
+  const files = listCheckpoints();
+  for (const file of files) {
+    const saved = tryCheckpoint(file);
+    if (saved) add(file, saved);
+  }
+  const mirror = tryCheckpoint(LATEST);
+  if (mirror && !entries.has(Date.parse(mirror.savedAt))) add(ensureDatedCopy(mirror), mirror);
+  if (!entries.size && (files.length || existsSync(LATEST))) throw new Error("No readable checkpoint. Save a new checkpoint first.");
+  return [...entries.values()].sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
+};
+
 const truncate = (text: string, width: number): string => (text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width));
 
 const show = (file?: string): void => {
@@ -2234,6 +2256,12 @@ const main = (): void => {
   const file = rest.find((arg) => !arg.startsWith("--"));
   if (command === "save") return save(rest.includes("--force"));
   if (command === "show") return show(file);
+  if (command === "checkpoints") {
+    const entries = checkpointHistory();
+    if (json) return console.log(JSON.stringify(entries));
+    for (const entry of entries) console.log(`${entry.savedAt}  ${entry.panes} panes  ${entry.file}`);
+    return;
+  }
   if (command === "restore") {
     const result = restore(file ?? defaultRestoreFile(), apply, false, rest.includes("--reopen-closed"));
     if (!result) return;
@@ -2246,7 +2274,7 @@ const main = (): void => {
     const result = status();
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
-  console.log("Usage: rexurrect save [--force] | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore | version | update");
+  console.log("Usage: rexurrect save [--force] | show [FILE] | checkpoints [--json] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore | version | update");
   console.log("A restore without --apply types nothing, but records which conversations are open (open-since-boot.json).");
   process.exitCode = 1;
 };
