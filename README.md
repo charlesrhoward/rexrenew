@@ -99,6 +99,8 @@ Excluded panes are never saved and never typed into. Exclusions apply to the ori
 
 Click **Rexurrect** in the Dock or choose **Restore Panes…** in the menu bar to preview the latest save. Use the **Checkpoint** menu to pick **Before reboot** or an earlier save by date. **Refresh** follows the newest save when **Latest** is selected and keeps a specific older selection otherwise. **Resume** uses the file you previewed, even if another save arrives.
 
+The preview groups tabs under their saved Rex sessions. Click a session to collapse its tabs, or use **Collapse All** to scan the session list. A split tab shows each pane underneath it. Click a tab or pane to see its full command and restore details. Plain shells appear for context and are never resumed. Collapsing a session only changes the view. **Resume** still covers all eligible panes in the checkpoint.
+
 The recovery window that appears automatically after a reboot, Restore at Login and `rexurrect restore` without a file still prefer the last save before the reboot.
 
 Checkpoints are kept in `~/.local/state/rexurrect/`. Anything older than 14 days is pruned, but the newest 50 are always kept.
@@ -114,6 +116,8 @@ Automatic selection skips damaged snapshots and prefers the newest readable chec
 ## Development
 
 Run `node --test tests/*.test.mjs` with Node 22.18 or later. These tests use temporary home directories and a simulated Rex server. `tests/install.zsh` checks `install.sh` and `rexurrect update` in a throwaway home with launchd stubbed out.
+
+On macOS, run `tests/session-outline.zsh` to check the app's session and tab grouping against synthetic previews. It does not launch Rex or the app.
 
 The menu bar uses a 36 × 36 PNG to avoid macOS rendering errors with the SVG mask. After editing the SVG, regenerate the PNG with `rsvg-convert -w 36 -h 36 -o icons/MenuBarIcon.png icons/MenuBarIcon.svg`.
 

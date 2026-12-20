@@ -673,7 +673,7 @@ const clearSaveHeld = (): void => {
 /** What a person calls the tab: its label, or for an unnamed tab the title its program set. */
 const DEFAULT_WINDOW_LABEL = /^Window [0-9a-f]{8}$/;
 const hasDefaultWindowLabel = (pane: Pick<PaneRecord, "windowId" | "windowLabel">): boolean =>
-  DEFAULT_WINDOW_LABEL.test(pane.windowLabel) && pane.windowId.endsWith(pane.windowLabel.slice("Window ".length));
+  DEFAULT_WINDOW_LABEL.test(pane.windowLabel) && nonempty(pane.windowId) && pane.windowId.endsWith(pane.windowLabel.slice("Window ".length));
 const tabName = (pane: PaneRecord): string => {
   if (!hasDefaultWindowLabel(pane)) return pane.windowLabel;
   return pane.title?.replace(SPINNER_PREFIX, "").trim() || pane.windowLabel;
@@ -836,7 +836,8 @@ const save = (force = false): void => {
 /** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
 const sameLayout = (before: PaneRecord[], after: PaneRecord[]): boolean => {
   const key = (panes: PaneRecord[]): string =>
-    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty ?? null]));
+    JSON.stringify(panes.map(({ blockId, sessionId, sessionLabel, windowId, windowLabel, cwd, program, resume, source, tty }) =>
+      [blockId, sessionId, sessionLabel, windowId, windowLabel, cwd, program, resume, source, tty ?? null]));
   return key(before) === key(after);
 };
 
@@ -1540,7 +1541,9 @@ const resolveTarget = (
       const running = foregroundOf(sessionId, pane.blockId);
       if (running === undefined || running === "login") return { skip: NO_ANSWER, reason: "failed" };
       if (running === IDLE) return { sessionId, blockId: pane.blockId, created: "" };
-      if (running !== EXITED) return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
+      if (running !== EXITED) return running === pane.program
+        ? { skip: `already running ${pane.program}`, reason: "running" }
+        : { skip: `busy running ${running}`, reason: "busy" };
       // A completed --keep-open target cannot take input. Treat it as missing.
     }
     if (!mayCreate) return { skip: CLOSED_SINCE_BOOT, reason: "closed" };
@@ -1596,6 +1599,8 @@ const resolveTarget = (
 };
 
 interface PlanItem {
+  sessionId: string;
+  windowId?: string;
   blockId: string;
   sessionLabel: string;
   windowLabel: string;
@@ -1605,7 +1610,7 @@ interface PlanItem {
   action: "run" | "skip";
   detail: string;
   /** "closed": skipped because the user closed its tab since the reboot. */
-  reason?: "closed" | "failed";
+  reason?: "closed" | "failed" | "open" | "running" | "busy" | "resumed";
   note?: string;
 }
 
@@ -1718,7 +1723,7 @@ const restore = (
   file: string,
   apply: boolean,
   onlyOnce = false,
-  reopenClosed = false,
+  options: { reopenClosed?: boolean; includeShells?: boolean } = {},
   lockOptions?: AcquireLockOptions,
   onAcquired?: () => void,
 ): RestoreResult | undefined => {
@@ -1729,7 +1734,7 @@ const restore = (
   try {
     if (onlyOnce && restoredThisBoot()) return undefined;
     onAcquired?.();
-    return restoreUnlocked(file, apply, reopenClosed);
+    return restoreUnlocked(file, apply, options.reopenClosed ?? false, !apply && !!options.includeShells);
   } finally {
     release();
   }
@@ -1787,7 +1792,7 @@ const launchStatus = (entry: RestoreRecord["panes"][string], pane: PaneRecord, w
 const UNCONFIRMED = "Launch unconfirmed. Check the tab. If nothing started, close that tab and refresh to retry.";
 const SHELL_FAILED = "The shell reported a failed launch. Check the directory and command, then retry.";
 
-const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): RestoreResult => {
+const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean, includeShells: boolean): RestoreResult => {
   const checkpoint = loadCheckpoint(file);
   const listSessions = () => rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   // Without a full answer we can't tell what is already open, so don't guess: retry (listing the
@@ -1837,7 +1842,15 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   const newTabs = new Map<string, { sessionId: string; blockId: string }>();
 
   for (const pane of checkpoint.panes) {
-    if (!pane.resume) continue;
+    const identity = {
+      sessionId: pane.sessionId, sessionLabel: pane.sessionLabel,
+      windowId: nonempty(pane.windowId) ? pane.windowId : undefined, windowLabel: tabName(pane),
+      blockId: pane.blockId, program: pane.program, source: pane.source,
+    };
+    if (!pane.resume) {
+      if (includeShells) items.push({ ...identity, command: "", action: "skip", detail: "No program to resume" });
+      continue;
+    }
     const manualClaude = pane.source === "claude-unverified" ||
       (pane.source === "relaunch" && (pane.program === "claude" || pane.resume[0].split("/").pop() === "claude"));
     const unresolved = manualClaude || pane.source === "codex-guess";
@@ -1849,7 +1862,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         : unsafeChars
           ? `cd ${JSON.stringify(pane.cwd)} && ${pane.resume.map((arg) => JSON.stringify(arg)).join(" ")}`
           : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
-    const base = { blockId: pane.blockId, sessionLabel: pane.sessionLabel, windowLabel: tabName(pane), program: pane.program, source: pane.source, command, note: pane.note };
+    const base = { ...identity, command, note: pane.note };
     if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
       items.push({ ...base, action: "skip", detail: EXCLUDED });
       continue;
@@ -1908,7 +1921,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
           }
         }
       }
-      items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
+      items.push({ ...base, action: "skip", reason: "open", detail: "conversation already open in a tab" });
       continue;
     }
     if (pane.program === "codex" && ((id && openConversations.uncertainCodexIds.has(id)) ||
@@ -1958,7 +1971,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
           delete earlier.pending;
           saveRestoreRecord(record);
         }
-        items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
+        items.push({ ...base, action: "skip", reason: "resumed", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
         continue;
       }
     }
@@ -2224,7 +2237,7 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
     file,
     true,
     true,
-    false,
+    {},
     {
       waitMs: REX_WAIT_ATTEMPTS * REX_WAIT_INTERVAL_MS,
       basePollMs: 100,
@@ -2263,7 +2276,10 @@ const main = (): void => {
     return;
   }
   if (command === "restore") {
-    const result = restore(file ?? defaultRestoreFile(), apply, false, rest.includes("--reopen-closed"));
+    const result = restore(file ?? defaultRestoreFile(), apply, false, {
+      reopenClosed: rest.includes("--reopen-closed"),
+      includeShells: json && rest.includes("--include-shells"),
+    });
     if (!result) return;
     if (hasFailures(result)) process.exitCode = 1;
     return json ? console.log(JSON.stringify(result)) : printRestore(result);

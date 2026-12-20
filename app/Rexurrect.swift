@@ -165,6 +165,8 @@ struct PlanItem: Decodable, Identifiable {
         listID ?? [blockId ?? "", sessionLabel, windowLabel, command].joined(separator: "\u{0}")
     }
     var listID: String?
+    let sessionId: String?
+    let windowId: String?
     let blockId: String?
     let sessionLabel: String
     let windowLabel: String
@@ -177,7 +179,45 @@ struct PlanItem: Decodable, Identifiable {
     let note: String?
 
     private enum CodingKeys: String, CodingKey {
-        case blockId, sessionLabel, windowLabel, program, source, command, action, detail, reason, note
+        case sessionId, windowId, blockId, sessionLabel, windowLabel, program, source, command, action, detail, reason, note
+    }
+}
+
+// Keep the checkpoint's order even when split panes appear apart in the block list.
+// Old previews lack IDs. Never infer a split from two tabs having the same name.
+private extension Array where Element == PlanItem {
+    func orderedGroups(by key: (PlanItem) -> String) -> [(String, [PlanItem])] {
+        var order: [String] = []
+        var groups: [String: [PlanItem]] = [:]
+        for item in self {
+            let id = key(item)
+            if groups[id] == nil { order.append(id) }
+            groups[id, default: []].append(item)
+        }
+        return order.map { ($0, groups[$0]!) }
+    }
+}
+
+struct SavedTab: Identifiable {
+    let id: String
+    let title: String
+    let panes: [PlanItem]
+}
+
+struct SavedSession: Identifiable {
+    let id: String
+    let name: String
+    let tabs: [SavedTab]
+
+    static func group(_ items: [PlanItem]) -> [SavedSession] {
+        items.orderedGroups { $0.sessionId ?? "label:\($0.sessionLabel)" }.map { id, items in
+            let tabs = items.orderedGroups { $0.windowId ?? "pane:\($0.id)" }.map { window, panes in
+                let label = panes[0].windowLabel
+                return SavedTab(id: window, title: label.isEmpty ? "Untitled tab" : label, panes: panes)
+            }
+            let name = items[0].sessionLabel
+            return SavedSession(id: id, name: name.isEmpty ? "Untitled session" : name, tabs: tabs)
+        }
     }
 }
 
@@ -186,6 +226,8 @@ struct RestoreResult: Decodable {
     let savedAt: String
     let applied: Bool
     let items: [PlanItem]
+    let sessions: [SavedSession]
+    var tabCount: Int { sessions.reduce(0) { $0 + $1.tabs.count } }
 
     private enum CodingKeys: String, CodingKey {
         case file, savedAt, applied, items
@@ -202,6 +244,7 @@ struct RestoreResult: Decodable {
             copy.listID = "\(index)\u{0}\(item.blockId ?? "")\u{0}\(item.sessionLabel)\u{0}\(item.windowLabel)\u{0}\(item.command)"
             return copy
         }
+        sessions = SavedSession.group(items)
     }
 }
 
@@ -596,7 +639,7 @@ final class CheckpointModel: ObservableObject {
                 planError = error.localizedDescription
                 return
             }
-            var arguments = ["restore"]
+            var arguments = ["restore", "--include-shells"]
             switch selection {
             case .latest:
                 guard let newest = checkpoints.first else {
@@ -693,12 +736,12 @@ final class CheckpointModel: ObservableObject {
     private func presentRestoreWindow() {
         if restoreWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 760, height: 520),
+                contentRect: NSRect(x: 0, y: 0, width: 820, height: 620),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
-            window.title = "Restore Rex Panes"
+            window.title = "Restore Rex Sessions"
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: RestoreView().environmentObject(self))
             window.center()
@@ -721,15 +764,15 @@ struct RestoreView: View {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
             }
             if let plan = model.plan {
-                List(plan.items) { item in PlanRow(item: item) }
-                    .listStyle(.inset(alternatesRowBackgrounds: true))
+                SessionOutline(plan: plan)
+                    .id(plan.file)
             } else {
                 Spacer()
             }
             footer
         }
         .padding(16)
-        .frame(minWidth: 560, minHeight: 360)
+        .frame(minWidth: 620, minHeight: 400)
     }
 
     private var checkpointTitle: String {
@@ -787,9 +830,6 @@ struct RestoreView: View {
                 Text("Checkpoint").font(.headline)
                 checkpointMenu
             }
-            Text("Panes already running their agent are skipped. Missing tabs are recreated.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -804,7 +844,7 @@ struct RestoreView: View {
                 // Tabs closed since the reboot stay closed unless asked for.
                 // Runs a full restore that also recreates the closed ones, so say so.
                 Button(model.pendingCount == 0
-                    ? "Reopen \(model.closedCount) Closed Tab\(model.closedCount == 1 ? "" : "s")"
+                    ? "Reopen \(model.closedCount) Closed Pane\(model.closedCount == 1 ? "" : "s")"
                     : "Resume All, Including \(model.closedCount) Closed") {
                     Task { await model.applyRestore(reopenClosed: true) }
                 }
@@ -819,31 +859,183 @@ struct RestoreView: View {
     }
 }
 
-struct PlanRow: View {
-    let item: PlanItem
+private func countLabel(_ count: Int, _ noun: String) -> String {
+    "\(count) \(noun)\(count == 1 ? "" : "s")"
+}
+
+private struct SessionOutline: View {
+    let plan: RestoreResult
+    @State private var collapsed: Set<String> = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(spacing: 0) {
             HStack {
-                Image(systemName: item.reason == "failed" ? "exclamationmark.triangle" : (item.action == "run" ? "play.circle.fill" : "checkmark.circle"))
-                    .foregroundStyle(item.reason == "failed" ? Color.red : (item.action == "run" ? Color.accentColor : Color.secondary))
-                Text("\(item.sessionLabel) › \(item.windowLabel)").fontWeight(.medium)
+                Text("\(countLabel(plan.sessions.count, "session")) · \(countLabel(plan.tabCount, "tab"))")
+                    .fontWeight(.medium)
                 Spacer()
-                Text(item.action == "run" ? "will resume (\(item.detail))" : item.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Button(collapsed.isEmpty ? "Collapse All" : "Expand All") {
+                    collapsed = collapsed.isEmpty ? Set(plan.sessions.map(\.id)) : []
+                }
+                .buttonStyle(.link)
             }
-            Text(item.command)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-            if let note = item.note {
-                Text(note).font(.caption).foregroundStyle(.orange)
+            .padding(.bottom, 9)
+
+            ScrollView {
+                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    ForEach(plan.sessions) { session in
+                        Section {
+                            if !collapsed.contains(session.id) {
+                                ForEach(session.tabs) { tab in
+                                    TabRow(tab: tab)
+                                    Divider().padding(.leading, 38)
+                                }
+                            }
+                        } header: {
+                            sessionHeader(session)
+                        }
+                    }
+                }
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
+        }
+    }
+
+    private func sessionHeader(_ session: SavedSession) -> some View {
+        let hidden = collapsed.contains(session.id)
+        let panes = session.tabs.flatMap(\.panes)
+        let failures = panes.filter { $0.reason == "failed" }.count
+        let pending = panes.filter { $0.action == "run" }.count
+        return Button {
+            if hidden { collapsed.remove(session.id) } else { collapsed.insert(session.id) }
+        } label: {
+            HStack(spacing: 9) {
+                Chevron(expanded: !hidden)
+                Text(session.name).font(.headline).lineLimit(1).help(session.name)
+                Text(countLabel(session.tabs.count, "tab")).foregroundStyle(.secondary)
+                Spacer()
+                if failures > 0 {
+                    Text("\(failures) failed").foregroundStyle(.red)
+                }
+                if pending > 0 {
+                    Text("\(pending) to resume").foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 13)
+            .frame(height: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(hidden ? "Collapsed" : "Expanded")
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+}
+
+private struct Chevron: View {
+    let expanded: Bool
+
+    var body: some View {
+        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(.secondary)
+            .frame(width: 12)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct TabRow: View {
+    let tab: SavedTab
+
+    var body: some View {
+        if tab.panes.count == 1 {
+            PaneRow(title: tab.title, item: tab.panes[0])
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.split.2x1").foregroundStyle(.secondary)
+                Text(tab.title).fontWeight(.medium).lineLimit(1).help(tab.title)
+                Text(countLabel(tab.panes.count, "pane")).foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.leading, 34)
+            .padding(.top, 8)
+            ForEach(Array(tab.panes.enumerated()), id: \.element.id) { index, item in
+                let label = item.windowLabel
+                PaneRow(title: label.isEmpty || label == tab.title ? "Pane \(index + 1)" : label, item: item)
+                    .padding(.leading, 21)
             }
         }
-        .padding(.vertical, 2)
+    }
+}
+
+private struct PaneRow: View {
+    let title: String
+    let item: PlanItem
+    @State private var expanded = false
+
+    private var status: (label: String, icon: String, color: Color) {
+        if item.action == "run" { return ("Will resume", "play.circle.fill", .accentColor) }
+        if item.source == "shell" { return ("Shell only", "terminal", .secondary) }
+        switch item.reason {
+        case "failed": return ("Failed", "exclamationmark.circle", .red)
+        case "closed": return ("Closed", "minus.circle", .secondary)
+        case "open": return ("Already open", "checkmark.circle", .green)
+        case "running": return ("Running", "checkmark.circle", .green)
+        case "resumed": return ("Resumed", "checkmark.circle", .green)
+        case "busy": return ("Busy", "pause.circle", .orange)
+        default: return ("Skipped", "minus.circle", .secondary)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack(spacing: 9) {
+                    Chevron(expanded: expanded)
+                    Text(title).lineLimit(1).truncationMode(.tail).help(title)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(item.program).foregroundStyle(.secondary).lineLimit(1)
+                        .frame(width: 104, alignment: .leading)
+                    HStack(spacing: 6) {
+                        Image(systemName: status.icon).foregroundStyle(status.color)
+                        Text(status.label)
+                    }
+                    .frame(width: 112, alignment: .leading)
+                }
+                .frame(minHeight: 22)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .help(item.detail)
+
+            if item.reason == "failed" || expanded || (item.action == "skip" && item.reason == nil && item.source != "shell") {
+                Text(item.detail)
+                    .font(.callout)
+                    .foregroundStyle(item.reason == "failed" ? Color.red : Color.secondary)
+                    .textSelection(.enabled)
+                    .padding(.leading, 21)
+            }
+            if let note = item.note {
+                Text(note).font(.callout).foregroundStyle(.orange).padding(.leading, 21)
+            }
+            if expanded && !item.command.isEmpty {
+                Text(item.command)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                    .padding(.leading, 21)
+            }
+        }
+        .padding(.leading, 34)
+        .padding(.trailing, 14)
+        .padding(.vertical, 5)
     }
 }
 

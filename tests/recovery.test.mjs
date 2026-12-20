@@ -941,6 +941,43 @@ test("after a Rex restart a save that loses most agent panes is held; panes stil
   assert.deepEqual(forced.read("latest.json").panes.map((p) => p.blockId), [blockId, gone[0]]);
 });
 
+test("moving a pane between identically named tabs or sessions updates the checkpoint", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  const fixture = { program: "codex", title: "Current task | work" };
+  assert.equal(s.run(fixture, "save").code, 0);
+  for (const key of ["windowId", "sessionId"]) {
+    const saved = s.read("latest.json");
+    const original = saved.panes[0][key];
+    saved.panes[0][key] = "previous";
+    s.put("latest.json", saved);
+    s.put("checkpoint-" + saved.savedAt.replace(/[:.]/g, "-") + ".json", saved);
+    assert.equal(s.run(fixture, "save").code, 0);
+    assert.equal(s.read("latest.json").panes[0][key], original);
+  }
+});
+
+test("the app can distinguish same-named sessions and tabs, split panes and plain shells", (t) => {
+  const shell = { ...pane, program: "shell", source: "shell", resume: null };
+  const s = sandbox(t, [
+    pane,
+    { ...shell, blockId: lost },
+    { ...shell, blockId: "another", windowId: "second" },
+    { ...shell, blockId: "elsewhere", sessionId: "other-session", windowId: "third" },
+    { ...shell, blockId: "legacy", windowId: undefined, windowLabel: "Window aaaa1111" },
+  ]);
+  const preview = s.restore({}, "--include-shells").json;
+  assert.deepEqual(preview.items.map(i => [i.sessionId, i.windowId, i.blockId]), [
+    [sessionId, "win", blockId], [sessionId, "win", lost], [sessionId, "second", "another"],
+    ["other-session", "third", "elsewhere"], [sessionId, undefined, "legacy"],
+  ]);
+  assert.ok(preview.items.slice(1).every(i => i.action === "skip" && i.command === ""));
+  assert.deepEqual(s.restore().json.items, preview.items.slice(0, 1));
+  assert.deepEqual(s.calls(), []);
+  assert.equal(s.restore({}, "--include-shells", "--apply").json.items.length, 1);
+  assert.equal(s.calls().length, 1);
+});
+
 test("restore leaves an unnamed tab unnamed and puts split panes back side by side", (t) => {
   const windowId = "window:10000000-0000-4000-8000-0000aaaa1111";
   const [second, third] = ["block:10000000-0000-4000-8000-000000000007", "block:10000000-0000-4000-8000-000000000009"];
