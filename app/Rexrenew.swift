@@ -176,6 +176,8 @@ struct PlanItem: Decodable, Identifiable {
     let windowLabel: String
     let program: String
     let source: String
+    let requiresReview: Bool?
+    var needsReview: Bool { requiresReview ?? ["relaunch", "continue"].contains(source) }
     let command: String
     let action: String
     let detail: String
@@ -183,7 +185,7 @@ struct PlanItem: Decodable, Identifiable {
     let note: String?
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, windowId, blockId, sessionLabel, windowLabel, program, source, command, action, detail, reason, note
+        case sessionId, windowId, blockId, sessionLabel, windowLabel, program, source, requiresReview, command, action, detail, reason, note
     }
 }
 
@@ -339,7 +341,7 @@ struct OutlineSelection {
     var expanded: Set<String> = []
 
     init(_ items: [PlanItem] = []) {
-        selected = Set(items.filter { $0.action == "run" && !["relaunch", "continue"].contains($0.source) }.compactMap(\.blockId))
+        selected = Set(items.filter { $0.action == "run" && !$0.needsReview }.compactMap(\.blockId))
     }
 
     func visible(_ items: [PlanItem]) -> [PlanItem] {
@@ -759,6 +761,18 @@ final class CheckpointModel: ObservableObject {
     func applyRestore() async {
         let targets = chosen
         guard !isBusy, !mutatingOperationInFlight, let preview = plan, !targets.isEmpty else { return }
+        let review = targets.filter(\.needsReview)
+        if !review.isEmpty {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Run commands without a verified conversation?"
+            let examples = review.prefix(4).map { "\($0.sessionLabel) › \($0.windowLabel) · \($0.program)" }.joined(separator: "\n")
+            let more = review.count > 4 ? "\nAnd \(review.count - 4) more" : ""
+            alert.informativeText = "These programs may start fresh or continue a different conversation.\n\n" + examples + more
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Run Selected")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
         let blocks = targets.compactMap(\.blockId).map { "--block=" + $0 }
         guard blocks.count == targets.count else { return }
         let reopenClosed = targets.contains { $0.reason == "closed" }
@@ -879,6 +893,11 @@ struct RestoreView: View {
         .frame(minWidth: 620, minHeight: 400)
     }
 
+    private var recoveryCheckpoint: CheckpointSummary? {
+        model.checkpoints.first { $0.file == model.status?.restoreFile && $0.beforeBoot }
+            ?? model.checkpoints.first { $0.beforeBoot }
+    }
+
     private var checkpointTitle: String {
         guard let plan = model.plan else { return model.isBusy ? "Loading checkpoints…" : "Choose a checkpoint" }
         if let pin = model.currentPin { return (pin.name ?? "Pinned") + " · " + pin.label }
@@ -886,7 +905,7 @@ struct RestoreView: View {
             return "Checkpoint from \(describe(parseDate(plan.savedAt)))"
         }
         if entry.file == model.checkpoints.first?.file { return "Latest · \(entry.label)" }
-        if entry.file == model.checkpoints.first(where: { $0.beforeBoot })?.file { return "Before reboot · \(entry.label)" }
+        if entry.file == recoveryCheckpoint?.file { return "Before reboot · \(entry.label)" }
         return entry.label
     }
 
@@ -904,7 +923,7 @@ struct RestoreView: View {
 
     private var checkpointMenu: some View {
         let newest = model.checkpoints.first
-        let recovery = model.checkpoints.first(where: { $0.file == model.status?.restoreFile && $0.beforeBoot }) ?? model.checkpoints.first(where: { $0.beforeBoot })
+        let recovery = recoveryCheckpoint
         let others = model.checkpoints.filter { $0.file != newest?.file && $0.file != recovery?.file }
         let days = Dictionary(grouping: others.dropFirst(5), by: \.day)
         return Menu {
@@ -1135,7 +1154,7 @@ private struct PaneRow: View {
 
     private var status: (label: String, icon: String, color: Color) {
         if item.action == "run" {
-            if item.source == "relaunch" || item.source == "continue" { return ("Review", "exclamationmark.triangle", .orange) }
+            if item.needsReview { return ("Review", "exclamationmark.triangle", .orange) }
             return checked ? ("Will resume", "play.circle.fill", .accentColor) : ("Available", "play.circle", .secondary)
         }
         if item.source == "shell" { return ("Shell only", "terminal", .secondary) }

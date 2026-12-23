@@ -1066,3 +1066,9 @@ test("no fallback across a removed tab or unverified command", t => {
     assert.equal(s.restore().json.items.length, 0);
   }
 });
+
+test("manual previews flag only commands without a verified conversation for review", t => {
+  const s = sandbox(t, [pane, { ...pane, blockId: lost, source: "rex", program: "kimi", resume: ["kimi", "--continue"] }]);
+  assert.deepEqual(s.restore().json.items.map(item => item.requiresReview), [false, true]);
+  assert.equal(s.status().reviewNeeded, 1);
+});

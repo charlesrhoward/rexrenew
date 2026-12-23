@@ -1656,6 +1656,7 @@ interface PlanItem {
   windowLabel: string;
   program: string;
   source: ResumeSource;
+  requiresReview: boolean;
   command: string;
   action: "run" | "skip";
   detail: string;
@@ -1918,6 +1919,7 @@ const restoreUnlocked = (file: string, apply: boolean, options: RestoreOptions):
       sessionId: pane.sessionId, sessionLabel: pane.sessionLabel,
       windowId: nonempty(pane.windowId) ? pane.windowId : undefined, windowLabel: tabName(pane),
       blockId: pane.blockId, program: pane.program, source: pane.source,
+      requiresReview: !!pane.resume && !verifiedChat(pane),
     };
     if (!pane.resume) {
       if (includeShells) items.push({ ...identity, command: "", action: "skip", detail: "No program to resume" });
@@ -1958,7 +1960,7 @@ const restoreUnlocked = (file: string, apply: boolean, options: RestoreOptions):
       items.push({ ...base, action: "skip", reason: "failed", detail: "Command or working directory contains control characters; run it manually." });
       continue;
     }
-    if (automatic && !verifiedChat(pane)) {
+    if (automatic && identity.requiresReview) {
       items.push({ ...base, action: "skip", detail: "Review this command manually. No verified conversation ID." });
       continue;
     }

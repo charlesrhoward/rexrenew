@@ -53,3 +53,10 @@ precondition(choices.selected == ["1", "2", "3", "5"])
 choices.toggle(preview.items)
 precondition(choices.chosen(preview.items).isEmpty)
 print("PASS visible-only selection, explicit closed/relaunch opt-in and busy pane exclusion")
+
+var unknown: [String: Any] = candidate("6", "kimi")
+unknown["source"] = "rex"
+unknown["requiresReview"] = true
+let unverified = try JSONDecoder().decode(PlanItem.self, from: JSONSerialization.data(withJSONObject: unknown))
+precondition(unverified.needsReview && OutlineSelection([unverified]).selected.isEmpty)
+print("PASS unverified conversation reported by CLI requires explicit selection")
