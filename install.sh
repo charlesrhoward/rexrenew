@@ -38,7 +38,19 @@ for arg in "$@"; do
   esac
 done
 
-version() { git -C "$repo" log -1 --format='%h (%cs)' 2>/dev/null || echo "unknown version"; }
+source "$repo/app/files.zsh"
+packaged=0
+if [[ -f "$repo/app/stamp" ]]; then
+  packaged=1
+  commit=$(<"$repo/commit")
+  released=$(<"$repo/date")
+  (cd "$repo" && shasum -a 256 -c manifest.sha256 >/dev/null) || { echo "Package verification failed." >&2; exit 1; }
+  mode=app
+else
+  commit=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)
+  released=$(git -C "$repo" log -1 --format=%cs 2>/dev/null || true)
+fi
+version() { echo "$commit ($released)"; }
 
 # ---------------------------------------------------------------- update this checkout, then run the new installer
 if (( want_update )); then
@@ -63,6 +75,7 @@ fi
 mkdir -p "$bin_dir" "$state_dir" "$agents_dir"
 [[ ! -L "$state_dir" ]] || { echo "Expected a private state directory." >&2; exit 1; }
 chmod 700 "$state_dir"
+guard_install_paths
 if [[ -f "$agents_dir/$label_prefix.autorestore.plist" ]]; then want_auto_restore=1; fi
 
 loaded() { launchctl print "gui/$uid/$label_prefix.$1" >/dev/null 2>&1; }
@@ -80,15 +93,18 @@ fi
 # Copies the CLI into ~/.local/bin. The app and the LaunchAgents run it from there.
 install_cli() {
   "$repo/bin/rexrenew-run" --import-legacy
-  if [[ -x "$bin_dir/rexrenew-argv" && ! "$repo/bin/rexrenew-argv.c" -nt "$bin_dir/rexrenew-argv" ]]; then :
+  if (( packaged )); then
+    cp "$repo/app/rexrenew-argv" "$bin_dir/rexrenew-argv.$$"
+    mv "$bin_dir/rexrenew-argv.$$" "$bin_dir/rexrenew-argv"
+  elif [[ -x "$bin_dir/rexrenew-argv" && ! "$repo/bin/rexrenew-argv.c" -nt "$bin_dir/rexrenew-argv" ]]; then :
   elif xcode-select -p >/dev/null 2>&1; then
     clang -Wall -Wextra -O2 "$repo/bin/rexrenew-argv.c" -o "$bin_dir/rexrenew-argv.$$"
     mv "$bin_dir/rexrenew-argv.$$" "$bin_dir/rexrenew-argv"
   else
     echo "Command Line Tools unavailable. Codex launch options will not be copied." >&2
   fi
-  cp "$repo/bin/rexrenew.ts" "$repo/bin/rexrenew-run" "$bin_dir/"
-  ln -sf "$bin_dir/rexrenew-run" "$bin_dir/rexrenew"
+  local stage=$(mktemp -d "$bin_dir/.rexrenew.XXXXXXXX")
+  { copy_commands "$repo/bin" "$stage" } always { rm -r "$stage" }
 }
 
 # Writes a LaunchAgent that runs `rexrenew <command>` and (re)loads it. CLI-only installs.
@@ -134,7 +150,7 @@ if [[ $mode == app ]]; then
     pgrep -x Rexrenew >/dev/null || opened=$(open -g "$app" 2>&1) || echo "Could not open $app: ${opened:-no reason given}. It opens at the next login." >&2
   elif ! "$repo/app/build.sh"; then
     failed=1
-    if [[ ! -d "$app" && -z "$old_app" && ! -f "$state_dir/migrated-v1" ]]; then
+    if [[ $packaged == 0 && ! -d "$app" && -z "$old_app" && ! -f "$state_dir/migrated-v1" ]]; then
       echo "Rexrenew.app did not build. Once the error above is fixed, rerun with --app to switch this Mac to the app." >&2
       # Nothing was replaced yet: fall back to saving from the CLI, so this Mac is covered tonight.
       echo "Installing the CLI alone instead." >&2
@@ -165,9 +181,15 @@ if [[ -f "$bin_dir/rexurrect-run" && ! -L "$bin_dir/rexurrect-run" ]] &&
 fi
 
 # ---------------------------------------------------------------- what is installed (rexrenew version / update read it)
+if (( packaged )); then
+  repo="internal disk image"
+  touch "$state_dir/packaged"
+elif [[ -f "$state_dir/packaged" ]]; then
+  unlink "$state_dir/packaged"
+fi
 print -r -- "$repo" > "$state_dir/source"
 esc() { local s=${1//[[:cntrl:]]/}; s=${s//\\/\\\\}; print -r -- "${s//\"/\\\"}"; }
-print -r -- "{\"commit\":\"$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)\",\"date\":\"$(git -C "$repo" log -1 --format=%cs 2>/dev/null || true)\",\"mode\":\"$mode\",\"source\":\"$(esc "$repo")\",\"installedAt\":\"$(date -u +%FT%TZ)\"}" \
+print -r -- "{\"commit\":\"$commit\",\"date\":\"$released\",\"mode\":\"$mode\",\"source\":\"$(esc "$repo")\",\"installedAt\":\"$(date -u +%FT%TZ)\"}" \
   > "$state_dir/install.json"
 
 # ---------------------------------------------------------------- one line that says what this Mac now does

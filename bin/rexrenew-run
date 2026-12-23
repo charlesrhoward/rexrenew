@@ -3,7 +3,15 @@
 # auto-save and Rexrenew.app). Picks the newest nvm Node 22+, which has
 # node:sqlite, else Homebrew's node. The script lives next to this wrapper.
 # `rexrenew update` pulls the latest into the checkout it was installed from and reinstalls what changed.
+if [[ "${1:-}" == uninstall ]]; then
+  shift
+  exec "${0:A:h}/rexrenew-uninstall" "$@"
+fi
 if [[ "${1:-}" == update ]]; then
+  if [[ -f "$HOME/.local/state/rexrenew/packaged" ]]; then
+    echo "Installed from a disk image. Open Install Rexrenew from the new disk image to update." >&2
+    exit 1
+  fi
   shift
   src="$HOME/dev/rexrenew"
   [[ -r "$HOME/.local/state/rexrenew/source" ]] && src=$(<"$HOME/.local/state/rexrenew/source")
@@ -13,14 +21,18 @@ fi
 rex_dir="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
 node_dirs=("$HOME"/.nvm/versions/node/v(2[2-9]|[3-9][0-9]).*/bin(N))
 node_dir=${node_dirs:+$(print -rl -- "${node_dirs[@]}" | sort -V | tail -1)}
-export PATH="$HOME/.local/bin:$rex_dir:${node_dir:+$node_dir:}/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.kimi-code/bin:$rex_dir:${node_dir:+$node_dir:}/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:/usr/bin:/bin"
+# Agents can be installed under an earlier nvm version than the Node used by this runner.
+for dir in "${(@Oa)node_dirs}"; do [[ -n "$dir" ]] && PATH+=":$dir"; done
 # Node 22.6-22.17 and 23.0-23.5 strip TypeScript types only behind a flag.
 flags=(--disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON)
-version=(${(s:.:)${$(node -v 2>/dev/null)#v}})
+runtime=node
+[[ -x "${0:A:h}/rexrenew-node" ]] && runtime="${0:A:h}/rexrenew-node"
+version=(${(s:.:)${$("$runtime" -v 2>/dev/null)#v}})
 if (( ${version[1]:-0} == 22 && ${version[2]:-0} < 18 || ${version[1]:-0} == 23 && ${version[2]:-0} < 6 )); then
   flags+=(--experimental-strip-types)
 fi
 if (( ${version[1]:-0} == 22 && ${version[2]:-0} < 13 || ${version[1]:-0} == 23 && ${version[2]:-0} < 4 )); then
   flags+=(--experimental-sqlite)
 fi
-exec node $flags "${0:A:h}/rexrenew.ts" "$@"
+exec "$runtime" $flags "${0:A:h}/rexrenew.ts" "$@"

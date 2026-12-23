@@ -369,11 +369,127 @@ struct OutlineSelection {
     }
 }
 
+enum SectionChoice: String, CaseIterable {
+    case restore = "Restore", readiness = "Readiness", history = "History", machines = "Macs"
+}
+
+struct Preflight: Decodable {
+    struct Row: Decodable, Identifiable {
+        let blockId, session, tab, program, state, detail: String
+        var id: String { blockId }
+    }
+    let checkedAt: String
+    let savedAt: String?
+    let held: Bool
+    let ready, review, excluded: Int
+    let items: [Row]
+    var prioritized: [Row] {
+        items.filter { !["ready","shell"].contains($0.state) } +
+        items.filter { $0.state == "ready" } + items.filter { $0.state == "shell" }
+    }
+}
+
+struct HistoryHit: Decodable, Identifiable {
+    let file, savedAt, session, tab, program: String
+    let name: String?
+    let blocks: [String]
+    var id: String { file }
+}
+
+struct HostSummary: Decodable, Identifiable {
+    let label, state: String
+    let local: Bool
+    let sessions, panes, verified, review: Int?
+    let savedAt, checkedAt: String?
+    var id: String { (local ? "local:" : "host:") + label }
+    var advice: String {
+        switch state {
+        case "Unreachable": return "Check the Rex connection and wake this host."
+        case "No report": return "Install Rexrenew and run Save Now on this host."
+        case "Stale": return "Check the host’s auto-save job or wake the Mac."
+        case "Held": return "Review the last good save before replacing it."
+        case "Save failed": return "Open Rex on this host and retry Save Now."
+        case "Review": return "Open Readiness on this Mac to inspect missing IDs."
+        case "Current": return "Recent successful save check"
+        default: return "Check the clock and save on this Mac."
+        }
+    }
+}
+
 // MARK: - Model
 
 @MainActor
 final class CheckpointModel: ObservableObject {
     static let shared = CheckpointModel()
+
+    @Published var section = SectionChoice.restore
+    @Published var preflight: Preflight?
+    @Published var hosts: [HostSummary] = []
+    @Published var historyQuery = ""
+    @Published var historyHits: [HistoryHit] = []
+    @Published var searched = ""
+    @Published var sectionError: String?
+    @Published var loadingSection: SectionChoice?
+    private var sectionGeneration = 0
+
+    func navigate(_ next: SectionChoice) {
+        section = next
+        sectionError = nil
+        sectionGeneration += 1
+        loadingSection = nil
+        if next == .readiness || next == .machines { Task { await reloadSection(next) } }
+        if next == .restore && plan == nil && !isBusy { Task { await loadPlan(.latest) } }
+    }
+
+    func reloadSection(_ next: SectionChoice) async {
+        guard section == next else { return }
+        sectionGeneration += 1
+        let generation = sectionGeneration
+        sectionError = nil
+        loadingSection = next
+        defer { if generation == sectionGeneration { loadingSection = nil } }
+        switch next {
+        case .readiness:
+            preflight = nil
+            let result = await runCheckpointJSON(Preflight.self, ["check"])
+            guard generation == sectionGeneration else { return }
+            do { preflight = try result.get() } catch { sectionError = error.localizedDescription }
+        case .machines:
+            hosts = []
+            let result = await runCheckpointJSON([HostSummary].self, ["hosts"])
+            guard generation == sectionGeneration else { return }
+            do { hosts = try result.get() } catch { sectionError = error.localizedDescription }
+        case .history:
+            historyHits = []
+            let query = historyQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else { searched = ""; return }
+            let result = await runCheckpointJSON([HistoryHit].self, ["search", query])
+            guard generation == sectionGeneration else { return }
+            searched = query
+            do { historyHits = try result.get() } catch { sectionError = error.localizedDescription }
+        case .restore: break
+        }
+    }
+
+    func previewHit(_ hit: HistoryHit) async {
+        guard !mutatingOperationInFlight else { return }
+        section = .restore
+        lastMessage = nil
+        await loadPlan(.saved(hit.file))
+        guard let current = plan, current.file == hit.file else { return }
+        guard current.savedAt == hit.savedAt else {
+            outline.selected.removeAll()
+            planError = "This checkpoint changed. Search again to review the new copy."
+            plan = nil
+            return
+        }
+        outline.selected.formIntersection(hit.blocks)
+        let matched = current.items.filter { hit.blocks.contains($0.blockId ?? "") }
+        outline.collapsed = Set(current.sessions.compactMap { session in
+            matched.contains { $0.sessionId == session.id } ? nil : session.id
+        })
+        lastMessage = "Only matching eligible conversations are preselected."
+    }
 
     @Published var status: CheckpointStatus?
     @Published var plan: RestoreResult?
@@ -414,6 +530,16 @@ final class CheckpointModel: ObservableObject {
     var failedCount: Int { plan?.items.filter { $0.reason == "failed" }.count ?? 0 }
 
     private init() {
+        if CommandLine.arguments.contains("--unregister") {
+            // The uninstaller calls the installed binary so ServiceManagement sees the right bundle.
+            for service in [BackgroundAgent.service(autoRestoreLabel), BackgroundAgent.service(autoSaveLabel), SMAppService.mainApp] {
+                if service.status == .enabled || service.status == .requiresApproval {
+                    do { try service.unregister() }
+                    catch { fputs("Could not remove login registration. Retry from the logged-in user account.\n", stderr); exit(1) }
+                }
+            }
+            exit(0)
+        }
         Task { await start() }
     }
 
@@ -828,7 +954,15 @@ final class CheckpointModel: ObservableObject {
         openAtLogin = SMAppService.mainApp.status == .enabled
     }
 
+    func showSection(_ section: SectionChoice) {
+        presentRestoreWindow()
+        navigate(section)
+    }
+
     func showRestoreWindow() {
+        sectionGeneration += 1
+        loadingSection = nil
+        section = .restore
         planGeneration += 1
         plan = nil
         planError = nil
@@ -867,11 +1001,168 @@ final class CheckpointModel: ObservableObject {
 
 // MARK: - Views
 
+private struct RecoveryTools: View {
+    @EnvironmentObject private var model: CheckpointModel
+    var body: some View {
+        HStack(spacing: 10) {
+            if model.section == .history {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Project, tab, folder, date or conversation ID", text: $model.historyQuery)
+                    .textFieldStyle(.roundedBorder).onSubmit { search() }
+                Button("Search all saves") { search() }
+                    .disabled(model.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                Text(model.section == .machines ? "Connected Rex hosts" : "Before you restart").font(.title3.bold())
+                Spacer()
+                if model.section == .readiness {
+                    Button("Save and recheck") {
+                        Task {
+                            await model.saveNow()
+                            await model.reloadSection(.readiness)
+                        }
+                    }.disabled(model.isBusy || model.loadingSection != nil)
+                }
+                Button("Refresh") { Task { await model.reloadSection(model.section) } }
+                    .disabled(model.loadingSection != nil)
+            }
+        }
+        if let error = model.sectionError {
+            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).textSelection(.enabled)
+        }
+        if let loading = model.loadingSection {
+            Spacer()
+            ProgressView(loading == .machines ? "Reading host reports…" : loading == .readiness ? "Checking live conversations…" : "Searching saves…")
+            Spacer()
+        } else {
+            switch model.section {
+            case .readiness: if let check = model.preflight { readiness(check) }
+            case .machines: fleet
+            case .history: history
+            case .restore: EmptyView()
+            }
+        }
+    }
+
+    private func search() { Task { await model.reloadSection(.history) } }
+
+    private func status(_ text: String, _ ok: Bool, neutral: Bool = false) -> some View {
+        Label(text, systemImage: neutral ? "minus.circle" : ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+            .font(.callout.weight(.medium)).foregroundStyle(neutral ? Color.secondary : ok ? .green : .orange)
+    }
+
+    @ViewBuilder private func readiness(_ report: Preflight) -> some View {
+        HStack {
+            status("\(report.ready) ready", true)
+            status("\(report.review) need attention", report.review == 0)
+            Text("\(report.excluded) excluded").foregroundStyle(.secondary)
+            Spacer()
+            Text("Checked \(describe(parseDate(report.checkedAt)))").foregroundStyle(.secondary)
+        }
+        if report.held {
+            status("Save held. Check the last good snapshot before you restart.", false)
+        }
+        if !model.autoRestoreEnabled {
+            Text("Restore at Login is off. Use Restore after signing in.").foregroundStyle(.orange)
+        }
+        if !model.autoSaveEnabled { Text("Auto-save is off. Save manually before restarting.").foregroundStyle(.orange) }
+        if let note = model.lastMessage { Text(note).lineLimit(2).foregroundStyle(.secondary) }
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(report.prioritized) { item in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(item.session + " › " + item.tab).fontWeight(.medium).lineLimit(1)
+                            Spacer()
+                            Text(item.program).foregroundStyle(.secondary)
+                            status(item.state.capitalized, item.state == "ready", neutral: item.state == "shell")
+                        }
+                        Text(item.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }.padding(12)
+                    Divider()
+                }
+                if report.items.isEmpty { Text("No included terminal panes are open.").padding() }
+            }
+        }.background(.background, in: RoundedRectangle(cornerRadius: 9))
+        Text("Ready checks the saved ID, program and folder. The agent still needs its conversation data and a valid login.")
+            .font(.callout).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var history: some View {
+        if model.searched.isEmpty {
+            Spacer()
+            Image(systemName: "clock.arrow.circlepath").font(.largeTitle).foregroundStyle(.secondary)
+            Text("Find a workspace across all checkpoints and pins").font(.headline)
+            Text("Try a session name, a project folder or a date like 2026-12-19.").foregroundStyle(.secondary)
+            Spacer()
+        } else {
+            HStack {
+                Text("\(countLabel(model.historyHits.count, "checkpoint")) matching “\(model.searched)”").lineLimit(1)
+                Spacer()
+                Text("Newest first").foregroundStyle(.secondary)
+            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.historyHits) { hit in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(hit.session + " › " + hit.tab).fontWeight(.medium).lineLimit(1)
+                                Text("\(describe(parseDate(hit.savedAt))) · \(hit.program) · \(countLabel(hit.blocks.count, "pane"))")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let name = hit.name { Label(name, systemImage: "pin.fill").lineLimit(1) }
+                            Button("Preview") { Task { await model.previewHit(hit) } }.disabled(model.isBusy)
+                        }.padding(12)
+                        Divider()
+                    }
+                    if model.historyHits.isEmpty { Text("Try fewer terms or a different date.").padding() }
+                }
+            }.background(.background, in: RoundedRectangle(cornerRadius: 9))
+            Text("Preview opens the saved layout with only matching eligible panes selected.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var fleet: some View {
+        Text("Each host shares counts and save times. Checks older than 35 minutes are marked stale.").foregroundStyle(.secondary)
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(model.hosts) { host in
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(host.label).fontWeight(.semibold)
+                            if let count = host.sessions { Text(countLabel(count,"session")).foregroundStyle(.secondary) }
+                            Spacer()
+                            status(host.state, host.state == "Current")
+                        }
+                        if let panes = host.panes, let verified = host.verified, let review = host.review {
+                            Text("\(panes) panes · \(verified) verified · \(review) for review")
+                            Text("Saved \(describe(parseDate(host.savedAt))) · Checked \(describe(parseDate(host.checkedAt)))")
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(host.advice).font(.callout).foregroundStyle(.secondary)
+                    }.padding(12)
+                    Divider()
+                }
+            }
+        }.background(.background, in: RoundedRectangle(cornerRadius: 9))
+        Text("Run recovery on the affected Mac. This dashboard never sends a resume command.").foregroundStyle(.secondary)
+    }
+}
+
 struct RestoreView: View {
     @EnvironmentObject private var model: CheckpointModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Picker("Workspace", selection: Binding(get: { model.section }, set: { model.navigate($0) })) {
+                ForEach(SectionChoice.allCases, id: \.self) { section in
+                    Text(section.rawValue).tag(section)
+                }
+            }.pickerStyle(.segmented).labelsHidden()
+            if model.section != .restore {
+                RecoveryTools()
+                if model.sectionError != nil { Spacer() }
+            } else {
             header
             if model.status?.shutdownFallback == true, model.status?.restoreFile == model.plan?.file {
                 Label("The last save before reboot contained only shells. Showing the previous conversations in those panes.", systemImage: "clock.arrow.circlepath")
@@ -888,9 +1179,10 @@ struct RestoreView: View {
                 Spacer()
             }
             footer
+            }
         }
         .padding(16)
-        .frame(minWidth: 620, minHeight: 400)
+        .frame(minWidth: 680, minHeight: 460)
     }
 
     private var recoveryCheckpoint: CheckpointSummary? {
@@ -1243,6 +1535,9 @@ struct MenuContent: View {
             .disabled(model.isBusy)
         Button("Restore Panes…") { model.showRestoreWindow() }
             .keyboardShortcut("r")
+        Button("Check Recovery Readiness…") { model.showSection(.readiness) }
+        Button("Search Checkpoints…") { model.showSection(.history) }
+        Button("Connected Macs…") { model.showSection(.machines) }
         Button("Open Rex") { Task { await model.openRexIfClosed(bringToFront: true) } }
             .keyboardShortcut("o")
         Divider()

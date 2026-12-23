@@ -60,3 +60,18 @@ unknown["requiresReview"] = true
 let unverified = try JSONDecoder().decode(PlanItem.self, from: JSONSerialization.data(withJSONObject: unknown))
 precondition(unverified.needsReview && OutlineSelection([unverified]).selected.isEmpty)
 print("PASS unverified conversation reported by CLI requires explicit selection")
+
+choices = OutlineSelection(preview.items)
+choices.collapsed.insert("s")
+precondition(choices.chosen(preview.items).count == 2)
+choices.selected.formIntersection(["2", "3", "5"])
+precondition(choices.chosen(preview.items).map(\.blockId) == ["2"])
+let check = try JSONDecoder().decode(Preflight.self, from: Data("""
+{"checkedAt":"2026-10-10T12:00:00.000Z","ready":1,"review":1,"held":false,"excluded":0,"items":[
+{"session":"a","tab":"x","blockId":"1","program":"pi","state":"ready","detail":"ok"},
+{"session":"a","tab":"y","blockId":"2","program":"codex","state":"blocked","detail":"Missing folder"}]}
+""".utf8))
+precondition(check.prioritized.map(\.blockId) == ["2","1"])
+let missing = try JSONDecoder().decode(HostSummary.self, from: Data(#"{"label":"Test","state":"No report","local":false}"#.utf8))
+precondition(missing.advice.contains("Save Now") && missing.verified == nil)
+print("PASS history preselection, collapse independence, readiness ordering and missing host report")

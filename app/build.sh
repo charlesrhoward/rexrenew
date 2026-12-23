@@ -11,7 +11,9 @@ set -euo pipefail
 umask 077
 source_dir=${0:A:h}
 icons_dir="$source_dir/../icons"
+source "$source_dir/files.zsh"
 source_stamp() {
+  if [[ -f "$source_dir/stamp" ]]; then cat "$source_dir/stamp"; return; fi
   cat "$source_dir/build.sh" "$source_dir/Rexrenew.swift" "$source_dir/../bin/rexrenew-argv.c" \
     "$icons_dir"/{AppIcon.png,MenuBarIcon.{pdf,svg,png}}(N) | shasum -a 256 | cut -c1-16
 }
@@ -26,25 +28,31 @@ trap 'rm -rf "$build_dir"' EXIT
 
 # The app runs the CLI in ~/.local/bin; install the one from this checkout so the two match.
 bin_dir="$HOME/.local/bin"
-mkdir -p "$bin_dir"
-clang -Wall -Wextra -O2 "$source_dir/../bin/rexrenew-argv.c" -o "$build_dir/rexrenew-argv"
+state_dir="$HOME/.local/state/rexrenew"
+mkdir -p "$bin_dir" "$state_dir"
+guard_install_paths
+if [[ -f "$source_dir/stamp" ]]; then
+  cp "$source_dir"/{Rexrenew,rexrenew-argv,AppIcon.icns} "$build_dir/"
+  icon_plist_entry='<key>CFBundleIconFile</key><string>AppIcon</string>'
+else
+  clang -Wall -Wextra -O2 "$source_dir/../bin/rexrenew-argv.c" -o "$build_dir/rexrenew-argv"
 
-arch=$(uname -m)
-swiftc -parse-as-library -O -swift-version 5 -target "${arch}-apple-macos14.0" \
-  "$source_dir/Rexrenew.swift" -o "$build_dir/Rexrenew"
+  arch=$(uname -m)
+  swiftc -parse-as-library -O -swift-version 5 -target "${arch}-apple-macos14.0" \
+    "$source_dir/Rexrenew.swift" -o "$build_dir/Rexrenew"
 
-icon_plist_entry=""
-if [[ -f "$icons_dir/AppIcon.png" ]]; then
-  iconset="$build_dir/AppIcon.iconset"
-  mkdir -p "$iconset"
-  for size in 16 32 128 256 512; do
-    sips -z $size $size "$icons_dir/AppIcon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    sips -z $((size * 2)) $((size * 2)) "$icons_dir/AppIcon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$iconset" -o "$build_dir/AppIcon.icns"
-  icon_plist_entry="<key>CFBundleIconFile</key><string>AppIcon</string>"
+  icon_plist_entry=""
+  if [[ -f "$icons_dir/AppIcon.png" ]]; then
+    iconset="$build_dir/AppIcon.iconset"
+    mkdir -p "$iconset"
+    for size in 16 32 128 256 512; do
+      sips -z $size $size "$icons_dir/AppIcon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+      sips -z $((size * 2)) $((size * 2)) "$icons_dir/AppIcon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$build_dir/AppIcon.icns"
+    icon_plist_entry="<key>CFBundleIconFile</key><string>AppIcon</string>"
+  fi
 fi
-
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$build_dir/Rexrenew" "$app/Contents/MacOS/Rexrenew"
 [[ -f "$build_dir/AppIcon.icns" ]] && cp "$build_dir/AppIcon.icns" "$app/Contents/Resources/"
@@ -94,8 +102,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Rexrenew</string>
   <key>CFBundleExecutable</key><string>Rexrenew</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.0</string>
-  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleShortVersionString</key><string>2.1</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>RexrenewBuild</key><string>$(date -u +%Y%m%dT%H%M%SZ)</string>
   <key>RexrenewSource</key><string>$(source_stamp)</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -116,27 +124,48 @@ if [[ -e "$target" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 
 fi
 # Finish the entire build before disturbing the previous installation.
 running() { pgrep -x Rexrenew >/dev/null || { [[ -n "$legacy" ]] && pgrep -x Rexurrect >/dev/null; }; }
-if running; then
-  osascript -e "tell application id \"$bundle_id\" to quit"
-  for _ in {1..20}; do running || break; perl -e 'select(undef,undef,undef,0.25)'; done
-  if running; then echo "The previous app is still running. Retry after it quits." >&2; exit 1; fi
-fi
-"$source_dir/../bin/rexrenew-run" --import-legacy
-mv "$build_dir/rexrenew-argv" "$bin_dir/rexrenew-argv"
-cp "$source_dir/../bin/rexrenew.ts" "$source_dir/../bin/rexrenew-run" "$bin_dir/"
-ln -sf "$bin_dir/rexrenew-run" "$bin_dir/rexrenew"
-# Keep the old bundle until the replacement opens successfully.
 previous=""
 if [[ -d "$target" ]]; then previous="$target"
 elif [[ -n "$legacy" ]]; then previous="$legacy"
 fi
-if [[ -n "$previous" ]]; then mv "$previous" "$build_dir/previous"; fi
-if ! mv "$app" "$target" || ! open -g "$target"; then
-  if [[ -d "$build_dir/previous" ]]; then
-    if [[ -d "$target" ]]; then mv "$target" "$build_dir/failed"; fi
-    mv "$build_dir/previous" "$previous"
-    open -g "$previous" || true
-  fi
-  exit 1
+backup="$build_dir/commands"
+mkdir "$backup"
+installed_files=(rexrenew-argv rexrenew.ts rexrenew-run rexrenew-uninstall rexrenew-node)
+for name in $installed_files; do
+  if [[ -f "$bin_dir/$name" ]]; then cp -p "$bin_dir/$name" "$backup/$name"; fi
+done
+was_link=0
+[[ -L "$bin_dir/rexrenew" ]] && was_link=1
+was_running=0
+if running; then
+  was_running=1
+  osascript -e "tell application id \"$bundle_id\" to quit"
+  for _ in {1..20}; do running || break; perl -e 'select(undef,undef,undef,0.25)'; done
+  if running; then echo "The previous app is still running. Retry after it quits." >&2; exit 1; fi
 fi
+
+# Keep both halves of the previous install until the new app has opened.
+activated=0
+finish_install() {
+  trap - EXIT
+  if (( ! activated )); then
+    if [[ ! -d "$app" && -d "$target" ]]; then mv "$target" "$build_dir/failed"; fi
+    if [[ -d "$build_dir/previous" ]]; then mv "$build_dir/previous" "$previous"; fi
+    for name in $installed_files; do
+      if [[ -f "$backup/$name" ]]; then mv -f "$backup/$name" "$bin_dir/$name"
+      elif [[ -f "$bin_dir/$name" ]]; then unlink "$bin_dir/$name"; fi
+    done
+    if (( ! was_link )) && [[ -L "$bin_dir/rexrenew" ]]; then unlink "$bin_dir/rexrenew"; fi
+    if (( was_running )) && [[ -n "$previous" ]]; then open -g "$previous" || true; fi
+  fi
+  rm -rf "$build_dir"
+}
+trap finish_install EXIT
+"$source_dir/../bin/rexrenew-run" --import-legacy
+mv "$build_dir/rexrenew-argv" "$bin_dir/rexrenew-argv"
+copy_commands "$source_dir/../bin" "$build_dir"
+if [[ -n "$previous" ]]; then mv "$previous" "$build_dir/previous"; fi
+mv "$app" "$target"
+open -g "$target"
+activated=1
 echo "Built and launched $target"

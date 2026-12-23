@@ -1072,3 +1072,93 @@ test("manual previews flag only commands without a verified conversation for rev
   assert.deepEqual(s.restore().json.items.map(item => item.requiresReview), [false, true]);
   assert.equal(s.status().reviewNeeded, 1);
 });
+
+test("readiness compares live selectors, programs, folders and exclusions without sending input", t => {
+  const s = sandbox(t);
+  const fixture = {program:"pi",exact:["pi","--session",current]};
+  const check = f => s.run(f,"check","--json").json;
+  assert.equal(s.run(fixture, "save").code,0);
+  assert.equal(check(fixture).items[0].state,"blocked");
+  writeFileSync(join(s.home,"pi"),"#!/bin/sh\n",{mode:0o700});
+  assert.equal(check(fixture).ready,1);
+  assert.equal(check({...fixture,exact:["pi","--session",previous]}).items[0].state,"unsaved");
+  assert.equal(check({...fixture,fgCwd:"/missing-"+current}).items[0].state,"blocked");
+  assert.equal(check({...fixture,exact:["pi","--continue"]}).review,1);
+  assert.equal(check({}).items[0].state,"shell");
+  s.exclude("*");
+  assert.equal(check(fixture).excluded,1);
+  assert.equal(check(fixture).items.length,0);
+  assert.deepEqual(s.calls(),[]);
+});
+
+test("history covers dates, pins and multi-term titles without returning launch args", t => {
+  const s = sandbox(t);
+  s.put("checkpoint-2020.json",{ savedAt:"2020-01-01T00:00:00.000Z",panes:[{...pane,title:"Garden plan",resume:[...pane.resume, "private-arg"]}] });
+  s.put("checkpoint-corrupt.json", "{");
+  s.run({}, "pin", "Known good",join(s.state,dated));
+  const hits = q => s.run({}, "search", q, "--json").json;
+  assert.equal(hits("known good").length,1);
+  assert.equal(hits("work codex").length,3);
+  assert.equal(hits("work codex")[0].savedAt,"2020-01-01T00:00:00.000Z");
+  assert.deepEqual(hits("GARDEN tab")[0].blocks,[blockId]);
+  assert.ok(!JSON.stringify(hits(current)).includes("private-arg"));
+  assert.deepEqual(hits("private-arg"),[]);
+  assert.equal(s.run({}, "search","--json").code,1);
+});
+
+test("additional agent selectors round trip, deduplicate and reject prompts, latest and forks", t => {
+  for (const [program,flag,id] of [["opencode","-s","ses_Ab135792468XYZ"],["gemini","-r",current],["cursor-agent","--resume",current],["pi","--session",current]]) {
+    const s = sandbox(t);
+    const fixture = {program,exact:[program,flag,id]};
+    assert.equal(s.run(fixture,"save").code,0);
+    const latest = join(s.state,"latest.json");
+    const saved = s.read("latest.json").panes[0];
+    assert.equal(saved.source,"agent-id");
+    assert.equal(saved.resume[2],id);
+    assert.equal(s.restore(fixture,latest).json.items[0].reason,"open");
+    assert.equal(s.restore({},latest).json.items[0].requiresReview,false);
+    assert.ok(s.restore({},latest).json.items[0].command.includes(id));
+    for (const args of [[flag,"latest"],[flag,id,"private-prompt"],["--fork",flag,id]]) {
+      assert.equal(s.run({program,exact:[program,...args]},"save").code,0);
+      assert.equal(s.read("latest.json").panes[0].source,"agent-unverified");
+      assert.ok(!JSON.stringify(s.read("latest.json")).includes("private-prompt"));
+      assert.equal(s.restore({},latest).json.items[0].action,"skip");
+    }
+  }
+});
+
+test("health reports omit conversation data, reflect failures and distinguish unreachable hosts", t => {
+  const s=sandbox(t);
+  assert.equal(s.run({program:"claude",records:[{chosen:true,command:["claude","--resume",current]}]},"save").code,0);
+  const health=s.read("health.json");
+  assert.equal(health.verified,1);
+  for (const text of [current,"Work",blockId,"claude","/tmp"]) assert.ok(!JSON.stringify(health).includes(text));
+  const fixture={health};
+  const rows=s.run(fixture,"hosts","--json").json;
+  assert.deepEqual(rows.map(r=>r.state),["Current","Current","Unreachable","No report","Stale","No report"]);
+  assert.equal(rows[1].sessions,1);
+  assert.equal(s.run({badAt:1,bad:"{}"},"save").code,1);
+  assert.equal(s.read("health.json").failed,true);
+  assert.deepEqual(s.calls(),[]);
+});
+
+test("a detached Rex filesystem block never prevents a terminal checkpoint or restore", t => {
+  const s = sandbox(t);
+  const fsBlock = { block_id: lost, flavor: "com.superlogical.fs.fs", placement: "detached" };
+  const shell = {block_id: blockId, flavor: "com.superlogical.terminal.shell", window_id: "win"};
+  const fixture = { blocks: [fsBlock, shell] };
+  assert.equal(s.run(fixture, "save").code, 0);
+  assert.deepEqual(s.read("latest.json").panes.map(p => p.blockId), [blockId]);
+  assert.equal(s.restore(fixture).json.items[0].action,"run");
+  const damaged = s.run({blocks:[{...shell, window_id:undefined}]}, "save");
+  assert.equal(damaged.code, 1);
+  assert.match(damaged.error,/block ls/);
+});
+
+test("explicit host selection contacts only exact registered Rex hosts", t => {
+  const s = sandbox(t);
+  const rows = s.run({}, "hosts", "--host=Offline", "--json").json;
+  assert.deepEqual(rows.map(r => r.label),["This Mac","Offline"]);
+  assert.equal(s.run({}, "hosts", "--host=Off", "--json").code,1);
+  assert.equal(s.run({}, "hosts", "--hosts=Offline", "--json").code,1);
+});
