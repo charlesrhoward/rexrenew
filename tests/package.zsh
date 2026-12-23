@@ -24,6 +24,7 @@ mkdir -p "$tmp/stubs" "$bin" "$HOME/.config/rexrenew"
 print '*' > "$HOME/.config/rexrenew/exclude"
 for name in open defaults osascript launchctl; do print '#!/bin/sh\nexit 0' > "$tmp/stubs/$name"; done
 for name in pgrep node swiftc clang xcrun iconutil git; do print '#!/bin/sh\nexit 1' > "$tmp/stubs/$name"; done
+print '#!/bin/sh\necho 27.3' > "$tmp/stubs/sw_vers"
 chmod +x "$tmp"/stubs/*
 export PATH="$tmp/stubs:/usr/bin:/bin:/usr/sbin:/sbin"
 print "foreign" > "$bin/rexrenew"
@@ -36,6 +37,9 @@ if "$src/install.sh" --app >/dev/null 2>&1; then exit 1; fi
 print '#!/bin/sh\nexit 0' > "$tmp/stubs/open"
 "$src/install.sh" --app
 codesign --verify --strict "$app"
+for job in "$app/Contents/Library/LaunchAgents/"*.plist; do
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$job")" == Contents/Resources/rexrenew-agent ]]
+done
 for binary in "$bin"/rexrenew-{node,argv} "$app/Contents/MacOS/Rexrenew"; do
   /usr/bin/lipo "$binary" -verify_arch arm64 x86_64
 done

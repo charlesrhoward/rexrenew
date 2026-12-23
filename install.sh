@@ -78,7 +78,12 @@ chmod 700 "$state_dir"
 guard_install_paths
 if [[ -f "$agents_dir/$label_prefix.autorestore.plist" ]]; then want_auto_restore=1; fi
 
-loaded() { launchctl print "gui/$uid/$label_prefix.$1" >/dev/null 2>&1; }
+loaded() {
+  local description
+  description=$(launchctl print "gui/$uid/$label_prefix.$1" 2>/dev/null) || return 1
+  # The old label may still be registered to the retired executable.
+  [[ "$description" != *rexurrect-agent* && "$description" != *rexurrect-run* ]]
+}
 can_build_app() { xcrun --find swiftc >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------- app or CLI alone?
@@ -198,4 +203,12 @@ for _ in {1..20}; do loaded autosave && break; [[ $mode == app ]] || break; perl
 saving="auto-save OFF (turn it on in the Rexrenew menu)"; loaded autosave && saving="saving every 15 minutes"
 restoring="restore at login off"; loaded autorestore && restoring="restore at login on"
 echo "Rexrenew $(version): $([[ $mode == app ]] && echo "app + CLI" || echo "CLI"), $saving, $restoring."
+if [[ $mode == app ]]; then
+  for name in autosave autorestore; do
+    if ! loaded "$name" && [[ "$(defaults read "$label_prefix" "wants.$label_prefix.$name" 2>/dev/null || true)" == 1 ]]; then
+      echo "Rexrenew $name is not registered. Allow Rexrenew in Login Items and reopen the app." >&2
+      failed=1
+    fi
+  done
+fi
 exit $failed

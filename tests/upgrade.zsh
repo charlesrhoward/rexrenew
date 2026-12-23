@@ -21,7 +21,11 @@ app="$HOME/Applications/Rexrenew.app"
 codesign --verify --strict "$app"
 [[ ! -d "$HOME/Applications/Rexurrect.app" && -f "$HOME/.local/state/rexrenew/latest.json" && ! -L "$HOME/.local/bin/rexurrect" ]]
 for file in "$app"/Contents/Library/LaunchAgents/*.plist; do
- program=$(/usr/libexec/PlistBuddy -c 'Print :Program' "$file")
+ if (( $(sw_vers -productVersion | cut -d. -f1) >= 26 )); then
+   program="$app/$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$file")"
+ else
+   program=$(/usr/libexec/PlistBuddy -c 'Print :Program' "$file")
+ fi
  [[ -x "$program" && "$program" = "$app/Contents/Resources/rexrenew-agent" ]]
 done
 cmp "$HOME/.config/rexurrect/exclude" "$HOME/.config/rexrenew/exclude"

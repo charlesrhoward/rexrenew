@@ -70,6 +70,13 @@ exec "$HOME/.local/bin/rexrenew-run" "$@"
 AGENT
 chmod +x "$app/Contents/Resources/rexrenew-agent"
 state_dir="$HOME/.local/state/rexrenew"
+# Newer ServiceManagement versions expect a bundle-relative launcher.
+# macOS 15 on our older Macs needs the absolute path instead.
+major=$(sw_vers -productVersion | cut -d. -f1)
+launcher="<key>Program</key><string>$target/Contents/Resources/rexrenew-agent</string>"
+if (( major >= 26 )); then
+  launcher="<key>BundleProgram</key><string>Contents/Resources/rexrenew-agent</string>"
+fi
 write_agent() {
   local name=$1 command=$2 schedule=$3
   cat > "$app/Contents/Library/LaunchAgents/$bundle_id.$name.plist" <<PLIST
@@ -78,7 +85,7 @@ write_agent() {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$bundle_id.$name</string>
-  <key>Program</key><string>$target/Contents/Resources/rexrenew-agent</string>
+  $launcher
   <key>ProgramArguments</key><array><string>rexrenew-agent</string><string>$command</string></array>
   <key>AssociatedBundleIdentifiers</key><array><string>$bundle_id</string></array>
   $schedule
