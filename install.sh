@@ -1,22 +1,28 @@
 #!/bin/zsh
-# Installs or updates rexurrect. Safe to rerun: it changes only what is out of date.
-#   ./install.sh                  Rexurrect.app + CLI. The app turns on auto-save and Open at Login; System Settings
-#                                 shows its schedules as one "Rexurrect" switch. Without a Swift toolchain, or on a
+# Installs or updates rexrenew. Safe to rerun: it changes only what is out of date.
+#   ./install.sh                  Rexrenew.app + CLI. The app turns on auto-save and Open at Login; System Settings
+#                                 shows its schedules as one "Rexrenew" switch. Without a Swift toolchain, or on a
 #                                 Mac that already runs the CLI alone, it installs the CLI alone.
 #   ./install.sh --cli            CLI + auto-save every 15 minutes, no app (no Swift toolchain needed)
 #   ./install.sh --app            the app, even on a Mac that runs the CLI alone today
 #   ./install.sh --auto-restore   also resume the panes by itself at login after a reboot,
 #                                 for a Mac nobody sits at (a Mac mini that loses power)
-#   ./install.sh --update         pull the latest rexurrect into this checkout first (what `rexurrect update` runs)
+#   ./install.sh --update         pull the latest rexrenew into this checkout first (what `rexrenew update` runs)
 #   ./install.sh --rebuild        rebuild the app even when its source has not changed
 # Flags combine: ./install.sh --cli --auto-restore
 set -euo pipefail
+umask 077
 repo=${0:A:h}
 bin_dir="$HOME/.local/bin"
-state_dir="$HOME/.local/state/rexurrect"
+state_dir="$HOME/.local/state/rexrenew"
 agents_dir="$HOME/Library/LaunchAgents"
-app="$HOME/Applications/Rexurrect.app"
+app="$HOME/Applications/Rexrenew.app"
+# Preserve macOS background-job identities across the product rename.
 label_prefix=io.github.charlesrhoward.rexurrect
+old_app="$HOME/Applications/Rexurrect.app"
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$old_app/Contents/Info.plist" 2>/dev/null || true)" != "$label_prefix" ]]; then
+  old_app=""
+fi
 uid=$(id -u)
 mode=auto want_auto_restore=0 want_update=0 want_rebuild=0
 pass=()
@@ -36,7 +42,7 @@ version() { git -C "$repo" log -1 --format='%h (%cs)' 2>/dev/null || echo "unkno
 
 # ---------------------------------------------------------------- update this checkout, then run the new installer
 if (( want_update )); then
-  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "$repo is not a git checkout, so it cannot update itself. Clone https://github.com/charlesrhoward/rexurrect" >&2; exit 1; }
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "$repo is not a git checkout, so it cannot update itself. Clone https://github.com/charlesrhoward/rexrenew" >&2; exit 1; }
   before=$(git -C "$repo" rev-parse HEAD)
   if ! pulled=$(git -C "$repo" pull -q --ff-only 2>&1); then
     echo "Could not update $repo (offline, local changes that conflict with the update, or a branch that moved away from GitHub's main). Git said:" >&2
@@ -50,18 +56,21 @@ if (( want_update )); then
 fi
 
 # Test the actual launchd runner and imports, without relying on a login PATH.
-if ! "$repo/bin/rexurrect-run" --check-runtime; then
-  echo "Rexurrect needs Node 22.6+ available to background jobs via ~/.local/bin, nvm, Homebrew or Volta." >&2
+if ! "$repo/bin/rexrenew-run" --check-runtime; then
+  echo "Rexrenew needs Node 22.6+ available to background jobs via ~/.local/bin, nvm, Homebrew or Volta." >&2
   exit 1
 fi
 mkdir -p "$bin_dir" "$state_dir" "$agents_dir"
+[[ ! -L "$state_dir" ]] || { echo "Expected a private state directory." >&2; exit 1; }
+chmod 700 "$state_dir"
+if [[ -f "$agents_dir/$label_prefix.autorestore.plist" ]]; then want_auto_restore=1; fi
 
 loaded() { launchctl print "gui/$uid/$label_prefix.$1" >/dev/null 2>&1; }
 can_build_app() { xcrun --find swiftc >/dev/null 2>&1 && xcrun --find clang >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------- app or CLI alone?
 if [[ $mode == auto ]]; then
-  if [[ -d "$app" ]]; then mode=app
+  if [[ -d "$app" || -n "$old_app" ]]; then mode=app
   elif [[ -f "$agents_dir/$label_prefix.autosave.plist" ]]; then mode=cli   # runs the CLI alone today: keep it that way
   elif can_build_app; then mode=app
   else mode=cli; echo "No Swift toolchain (xcode-select --install adds one), so this installs the CLI without the app."
@@ -70,18 +79,19 @@ fi
 
 # Copies the CLI into ~/.local/bin. The app and the LaunchAgents run it from there.
 install_cli() {
-  if [[ -x "$bin_dir/rexurrect-argv" && ! "$repo/bin/rexurrect-argv.c" -nt "$bin_dir/rexurrect-argv" ]]; then :
+  "$repo/bin/rexrenew-run" --import-legacy
+  if [[ -x "$bin_dir/rexrenew-argv" && ! "$repo/bin/rexrenew-argv.c" -nt "$bin_dir/rexrenew-argv" ]]; then :
   elif xcode-select -p >/dev/null 2>&1; then
-    clang -Wall -Wextra -O2 "$repo/bin/rexurrect-argv.c" -o "$bin_dir/rexurrect-argv.$$"
-    mv "$bin_dir/rexurrect-argv.$$" "$bin_dir/rexurrect-argv"
+    clang -Wall -Wextra -O2 "$repo/bin/rexrenew-argv.c" -o "$bin_dir/rexrenew-argv.$$"
+    mv "$bin_dir/rexrenew-argv.$$" "$bin_dir/rexrenew-argv"
   else
     echo "Command Line Tools unavailable. Codex launch options will not be copied." >&2
   fi
-  cp "$repo/bin/rexurrect.ts" "$repo/bin/rexurrect-run" "$bin_dir/"
-  ln -sf "$bin_dir/rexurrect-run" "$bin_dir/rexurrect"
+  cp "$repo/bin/rexrenew.ts" "$repo/bin/rexrenew-run" "$bin_dir/"
+  ln -sf "$bin_dir/rexrenew-run" "$bin_dir/rexrenew"
 }
 
-# Writes a LaunchAgent that runs `rexurrect <command>` and (re)loads it. CLI-only installs.
+# Writes a LaunchAgent that runs `rexrenew <command>` and (re)loads it. CLI-only installs.
 install_agent() {
   local name=$1 command=$2 schedule=$3
   local label="$label_prefix.$name" plist="$agents_dir/$label_prefix.$name.plist" new
@@ -91,7 +101,7 @@ install_agent() {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array><string>$bin_dir/rexurrect-run</string><string>$command</string></array>
+  <key>ProgramArguments</key><array><string>$bin_dir/rexrenew-run</string><string>$command</string></array>
   $schedule
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>$state_dir/$name.log</string>
@@ -109,40 +119,52 @@ PLIST
 
 failed=0
 if [[ $mode == app ]]; then
-  # The app registers its own copies of both agents (one "Rexurrect" switch in System Settings) and moves any loose
+  # The app registers its own copies of both agents (one "Rexrenew" switch in System Settings) and moves any loose
   # ones from an older install into itself. It reads wantsAutoRestore when it starts.
   (( want_auto_restore )) && defaults write io.github.charlesrhoward.rexurrect wantsAutoRestore -bool true
   stamp=$("$repo/app/build.sh" --stamp)
-  built=$(/usr/libexec/PlistBuddy -c 'Print :RexurrectSource' "$app/Contents/Info.plist" 2>/dev/null || true)
+  built=$(/usr/libexec/PlistBuddy -c 'Print :RexrenewSource' "$app/Contents/Info.plist" 2>/dev/null || true)
   if (( ! want_rebuild )) && [[ "$built" == "$stamp" ]]; then
     # Same app source: replacing a running app for nothing can stop at a macOS permission prompt. Refresh the CLI only.
     install_cli
-    if (( want_auto_restore )) && ! loaded autorestore && pgrep -x Rexurrect >/dev/null; then
+    if (( want_auto_restore )) && ! loaded autorestore && pgrep -x Rexrenew >/dev/null; then
       osascript -e "tell application id \"$label_prefix\" to quit" >/dev/null 2>&1 || true
-      for _ in {1..20}; do pgrep -x Rexurrect >/dev/null || break; perl -e 'select(undef,undef,undef,0.25)'; done
+      for _ in {1..20}; do pgrep -x Rexrenew >/dev/null || break; perl -e 'select(undef,undef,undef,0.25)'; done
     fi
-    pgrep -x Rexurrect >/dev/null || opened=$(open -g "$app" 2>&1) || echo "Could not open $app: ${opened:-no reason given}. It opens at the next login." >&2
+    pgrep -x Rexrenew >/dev/null || opened=$(open -g "$app" 2>&1) || echo "Could not open $app: ${opened:-no reason given}. It opens at the next login." >&2
   elif ! "$repo/app/build.sh"; then
     failed=1
-    if [[ ! -d "$app" ]]; then
-      echo "Rexurrect.app did not build. Once the error above is fixed, rerun with --app to switch this Mac to the app." >&2
+    if [[ ! -d "$app" && -z "$old_app" && ! -f "$state_dir/migrated-v1" ]]; then
+      echo "Rexrenew.app did not build. Once the error above is fixed, rerun with --app to switch this Mac to the app." >&2
       # Nothing was replaced yet: fall back to saving from the CLI, so this Mac is covered tonight.
       echo "Installing the CLI alone instead." >&2
       mode=cli
     else
-      echo "Rexurrect.app did not rebuild. Once the error above is fixed, rerun with --rebuild." >&2
-      install_cli   # the existing app keeps running and uses the new CLI
+      echo "Rexrenew.app did not rebuild. Once the error above is fixed, rerun with --rebuild." >&2
+      exit 1   # keep the existing CLI, app and install record together
     fi
   fi
 fi
 if [[ $mode == cli ]]; then
-  [[ -d "$app" ]] && echo "Rexurrect.app is installed too. Remove it, or both schedule saves: rm -rf $app" >&2
+  if [[ -d "$app" || -n "$old_app" ]]; then
+    echo "An app installation already manages these jobs. Run install.sh --app to upgrade it." >&2
+    exit 1
+  fi
   install_cli
   install_agent autosave save "<key>StartInterval</key><integer>900</integer><key>RunAtLoad</key><false/><key>LowPriorityIO</key><true/>"
   (( want_auto_restore )) && install_agent autorestore autorestore "<key>RunAtLoad</key><true/>"
 fi
 
-# ---------------------------------------------------------------- what is installed (rexurrect version / update read it)
+# Retire only the symlink our old installer created. A foreign binary is untouched.
+if [[ -f "$bin_dir/rexurrect-run" && ! -L "$bin_dir/rexurrect-run" ]] &&
+   grep -q 'charlesrhoward/rexurrect' "$bin_dir/rexurrect-run"; then
+  if [[ -L "$bin_dir/rexurrect" && "$(readlink "$bin_dir/rexurrect")" == "$bin_dir/rexurrect-run" ]]; then
+    unlink "$bin_dir/rexurrect"
+  fi
+  touch "$state_dir/migrated-v1"
+fi
+
+# ---------------------------------------------------------------- what is installed (rexrenew version / update read it)
 print -r -- "$repo" > "$state_dir/source"
 esc() { local s=${1//[[:cntrl:]]/}; s=${s//\\/\\\\}; print -r -- "${s//\"/\\\"}"; }
 print -r -- "{\"commit\":\"$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || true)\",\"date\":\"$(git -C "$repo" log -1 --format=%cs 2>/dev/null || true)\",\"mode\":\"$mode\",\"source\":\"$(esc "$repo")\",\"installedAt\":\"$(date -u +%FT%TZ)\"}" \
@@ -151,7 +173,7 @@ print -r -- "{\"commit\":\"$(git -C "$repo" rev-parse --short HEAD 2>/dev/null |
 # ---------------------------------------------------------------- one line that says what this Mac now does
 # The app registers its agents a moment after it opens.
 for _ in {1..20}; do loaded autosave && break; [[ $mode == app ]] || break; perl -e 'select(undef,undef,undef,0.5)'; done
-saving="auto-save OFF (turn it on in the Rexurrect menu)"; loaded autosave && saving="saving every 15 minutes"
+saving="auto-save OFF (turn it on in the Rexrenew menu)"; loaded autosave && saving="saving every 15 minutes"
 restoring="restore at login off"; loaded autorestore && restoring="restore at login on"
-echo "Rexurrect $(version): $([[ $mode == app ]] && echo "app + CLI" || echo "CLI"), $saving, $restoring."
+echo "Rexrenew $(version): $([[ $mode == app ]] && echo "app + CLI" || echo "CLI"), $saving, $restoring."
 exit $failed

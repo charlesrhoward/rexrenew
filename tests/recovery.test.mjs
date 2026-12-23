@@ -19,19 +19,19 @@ const savedAt = "2000-01-01T00:00:00.000Z";
 const dated = "checkpoint-2000-01-01T00-00-00-000Z.json";
 
 function sandbox(t, panes = [pane]) {
-  const home = mkdtempSync(join(tmpdir(), "rexurrect-"));
+  const home = mkdtempSync(join(tmpdir(), "rexrenew-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const state = join(home, ".local/state/rexurrect");
-  for (const dir of [state, join(home, ".codex"), join(home, ".config/rexurrect")]) mkdirSync(dir, { recursive: true });
+  const state = join(home, ".local/state/rexrenew");
+  for (const dir of [state, join(home, ".codex"), join(home, ".config/rexrenew")]) mkdirSync(dir, { recursive: true });
   const put = (file, data) => writeFileSync(join(state, file), typeof data === "string" ? data : JSON.stringify(data));
   const read = (file) => JSON.parse(readFileSync(join(state, file), "utf8"));
-  const exclude = (rule) => writeFileSync(join(home, ".config/rexurrect/exclude"), rule);
+  const exclude = (rule) => writeFileSync(join(home, ".config/rexrenew/exclude"), rule);
   const calls = () => existsSync(join(home, "calls")) ? readFileSync(join(home, "calls"), "utf8").trim().split("\n").map(JSON.parse) : [];
   put(dated, { savedAt, panes });
   put("latest.json", { savedAt, panes });
   const run = (fixture, ...args) => {
     const child = spawnSync(process.execPath, ["--no-warnings", "--import", join(import.meta.dirname, "fake-rex.mjs"),
-      join(import.meta.dirname, "../bin/rexurrect.ts"), ...args], {
+      join(import.meta.dirname, "../bin/rexrenew.ts"), ...args], {
       env: { HOME: home, PATH: home, ...(fixture.env ?? {}), FIXTURE: JSON.stringify({ sessionId, blockId, newBlock, boot, ...fixture }) },
       timeout: 10000, encoding: "utf8",
     });
@@ -765,7 +765,7 @@ test("printRestore escapes control characters in labels and skipped commands", (
       resume: ["codex", "resume", current, "--model", "bad\x1b]0;pwn\x07\x9bmodel"],
     },
   ]);
-  // Trigger both unsafe-chars skip and "this pane is running rexurrect" skip path.
+  // Trigger both unsafe-chars skip and "this pane is running rexrenew" skip path.
   for (const env of [{}, { REX_BLOCK: blockId }]) {
     const res = s.run({ env }, "restore");
     assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(res.out), false, `raw control byte in output: ${JSON.stringify(res.out)}`);
@@ -1002,4 +1002,67 @@ test("restore leaves an unnamed tab unnamed and puts split panes back side by si
     ["move", "-s", sessionId, newBlocks[1], "right", newBlocks[0], "--ratio", "30"],
     ["move", "-s", sessionId, newBlocks[2], "below", newBlocks[1], "--ratio", "40"],
   ]);
+});
+
+test("selected panes only, including when other saved tabs need creation", t => {
+  const s = sandbox(t, [pane, { ...pane, blockId: lost, windowLabel: "Other", resume: ["codex", "resume", previous] }]);
+  for (const flag of ["--block=", "--block", "--blocks=" + blockId, "--block=absent", "--saved-at=stale"]) {
+    assert.equal(s.restore({}, flag, "--apply").code, 1);
+  }
+  assert.deepEqual(s.calls(), []);
+  const result = s.restore({}, "--block=" + blockId, "--saved-at=" + savedAt, "--apply");
+  assert.deepEqual(result.json.items.map(p => p.blockId), [blockId]);
+  assert.deepEqual(s.calls().map(c => c[0]), ["send"]);
+  assert.equal(s.restore({}, "--block=" + lost).json.items[0].action, "run");
+});
+
+test("pins survive history loss and never change the latest save", t => {
+  const s = sandbox(t);
+  const pinned = s.run({}, "pin", "Working set", "--json").json;
+  assert.equal(pinned.file, join(s.state, "pins/Working set.json"));
+  assert.equal(s.run({}, "pin", "Working set").code, 1);
+  assert.equal(s.run({}, "pin", "../bad").code, 1);
+  assert.equal(s.run({}, "unpin", "../latest").code, 1);
+  assert.equal(s.run({}, "checkpoints", "--json").json.length, 1);
+  rmSync(join(s.state, dated)); rmSync(join(s.state, "latest.json"));
+  assert.deepEqual(s.run({}, "checkpoints", "--pinned", "--json").json.map(p => p.name), ["Working set"]);
+  assert.equal(s.restore({}, "--pin=Working set").json.items[0].action, "run");
+  assert.equal(s.run({}, "unpin", "Working set").code, 0);
+  assert.equal(s.restore({}, "--pin=Working set").code, 1);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("the last shell-only save before shutdown does not strand a single verified chat", t => {
+  const s = sandbox(t);
+  const shell = { ...pane, source: "shell", program: "shell", resume: null };
+  const saveShell = (seconds, edits) => {
+    const time = new Date((boot - seconds) * 1000).toISOString();
+    const last = {savedAt: time, panes: [{ ...shell, ...edits }]};
+    s.put("latest.json", last);
+    s.put("checkpoint-final.json", last);
+    return time;
+  };
+  for (const [seconds, edits] of [[121, {}], [10, { blockId: lost }], [10, { cwd: "/elsewhere" }], [10, {windowId:"new"}]]) {
+    const time = saveShell(seconds, edits);
+    assert.equal(s.status().restoreSavedAt, time);
+  }
+  const last = saveShell(20, {});
+  assert.equal(s.status().shutdownFallback, true);
+  assert.equal(s.status().latestSavedAt, last);
+  assert.equal(s.restore().json.savedAt, savedAt);
+  assert.equal(s.run({}, "checkpoints", "--json").json[0].savedAt, last);
+  s.exclude("*");
+  assert.equal(s.run({}, "autorestore").code, 0);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("no fallback across a removed tab or unverified command", t => {
+  for (const item of [{...pane, blockId:lost}, {...pane, program:"vim", source:"relaunch",resume:["vim"]}]) {
+    const s = sandbox(t, [item]);
+    const last = {savedAt:new Date((boot-20)*1000).toISOString(), panes:[{...pane,source:"shell",program:"shell",resume:null}]};
+    s.put("latest.json",last);
+    s.put("checkpoint-final.json",last);
+    assert.equal(s.status().shutdownFallback,false);
+    assert.equal(s.restore().json.items.length, 0);
+  }
 });

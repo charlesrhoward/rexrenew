@@ -1,6 +1,6 @@
 // Run with tests/session-outline.zsh. Decoding a synthetic plan never starts the app or Rex.
 import Foundation
-@testable import Rexurrect
+@testable import Rexrenew
 
 func pane(_ session: String?, _ tab: String?, _ block: String) -> [String: String] {
     var row = ["blockId": block, "sessionLabel": "Work", "windowLabel": "Review",
@@ -28,3 +28,28 @@ precondition(plan.items.map(\.blockId) == ["1", "2", "3", "4"])
 let legacy = try decode([pane(nil, nil, "1"), pane(nil, nil, "2")])
 precondition(legacy.sessions.count == 1 && legacy.tabCount == 2)
 print("PASS session order, repeated labels, nonadjacent splits and legacy plans")
+
+func candidate(_ id: String, _ program: String, _ reason: String? = nil) -> [String:String] {
+    var row = pane("s", "split", id)
+    row["program"] = program
+    row["source"] = program == "vim" ? "relaunch" : "codex-title"
+    row["action"] = reason == nil ? "run" : "skip"
+    row["reason"] = reason
+    return row
+}
+let preview = try decode([candidate("1", "codex"), candidate("2", "claude"),
+    candidate("3", "codex", "closed"), candidate("4", "codex", "busy"), candidate("5", "vim")])
+var choices = OutlineSelection(preview.items)
+precondition(choices.selected == ["1", "2"])
+choices.query = "CODEX"
+precondition(choices.chosen(preview.items).map(\.blockId) == ["1"])
+choices.toggle(choices.visible(preview.items))
+precondition(choices.chosen(preview.items).map(\.blockId) == ["1", "3"])
+choices.toggle(choices.visible(preview.items))
+precondition(choices.selected == ["2"])
+choices.query = ""
+choices.toggle(preview.sessions[0].tabs[0].panes)
+precondition(choices.selected == ["1", "2", "3", "5"])
+choices.toggle(preview.items)
+precondition(choices.chosen(preview.items).isEmpty)
+print("PASS visible-only selection, explicit closed/relaunch opt-in and busy pane exclusion")

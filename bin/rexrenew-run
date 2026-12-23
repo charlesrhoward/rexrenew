@@ -1,13 +1,13 @@
 #!/bin/zsh
-# Runs rexurrect with a PATH that works outside a login shell (the launchd
-# auto-save and Rexurrect.app). Picks the newest nvm Node 22+, which has
+# Runs rexrenew with a PATH that works outside a login shell (the launchd
+# auto-save and Rexrenew.app). Picks the newest nvm Node 22+, which has
 # node:sqlite, else Homebrew's node. The script lives next to this wrapper.
-# `rexurrect update` pulls the latest into the checkout it was installed from and reinstalls what changed.
+# `rexrenew update` pulls the latest into the checkout it was installed from and reinstalls what changed.
 if [[ "${1:-}" == update ]]; then
   shift
-  src="$HOME/dev/rexurrect"
-  [[ -r "$HOME/.local/state/rexurrect/source" ]] && src=$(<"$HOME/.local/state/rexurrect/source")
-  [[ -x "$src/install.sh" ]] || { print -u2 "rexurrect update: no checkout at $src. Clone https://github.com/charlesrhoward/rexurrect and run its install.sh once."; exit 1; }
+  src="$HOME/dev/rexrenew"
+  [[ -r "$HOME/.local/state/rexrenew/source" ]] && src=$(<"$HOME/.local/state/rexrenew/source")
+  [[ -x "$src/install.sh" ]] || { print -u2 "rexrenew update: no checkout at $src. Clone https://github.com/charlesrhoward/rexrenew and run its install.sh once."; exit 1; }
   exec "$src/install.sh" --update "$@"
 fi
 rex_dir="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
@@ -23,4 +23,4 @@ fi
 if (( ${version[1]:-0} == 22 && ${version[2]:-0} < 13 || ${version[1]:-0} == 23 && ${version[2]:-0} < 4 )); then
   flags+=(--experimental-sqlite)
 fi
-exec node $flags "${0:A:h}/rexurrect.ts" "$@"
+exec node $flags "${0:A:h}/rexrenew.ts" "$@"

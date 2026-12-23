@@ -1,8 +1,8 @@
-// Rexurrect: a menu bar and Dock app around ~/.local/bin/rexurrect.
+// Rexrenew: a menu bar and Dock app around ~/.local/bin/rexrenew.
 // Saves which agent conversation runs in each Rex pane, schedules a save every
 // 15 minutes, and resumes the panes after a reboot. Both schedules are LaunchAgents
 // inside this app (Contents/Library/LaunchAgents), registered with SMAppService, so
-// System Settings shows them as one "Rexurrect" switch under Allow in Background.
+// System Settings shows them as one "Rexrenew" switch under Allow in Background.
 // Clicking the Dock icon opens the restore window. Opening this app also opens Rex
 // when it is closed, so a restore never fails because Rex was not running.
 // Build: app/build.sh (icons go in ./icons/)
@@ -13,8 +13,8 @@ import ServiceManagement
 import SwiftUI
 
 private let home = FileManager.default.homeDirectoryForCurrentUser.path
-private let runnerPath = home + "/.local/bin/rexurrect-run"
-private let stateDir = home + "/.local/state/rexurrect"
+private let runnerPath = home + "/.local/bin/rexrenew-run"
+private let stateDir = home + "/.local/state/rexrenew"
 private let autoSaveLabel = "io.github.charlesrhoward.rexurrect.autosave"
 private let autoRestoreLabel = "io.github.charlesrhoward.rexurrect.autorestore"
 private let autoRestoreKey = "wantsAutoRestore"
@@ -130,6 +130,9 @@ enum BackgroundAgent {
 struct CheckpointStatus: Decodable {
     let latestSavedAt: String?
     let latestPanes: Int
+    let verifiedChats: Int?
+    let reviewNeeded: Int?
+    let shutdownFallback: Bool?
     let bootTime: String
     let restoreFile: String?
     let restoreSavedAt: String?
@@ -146,6 +149,7 @@ struct CheckpointSummary: Decodable, Identifiable {
     let file: String
     let savedAt: String
     let panes: Int
+    let name: String?
     let beforeBoot: Bool
     var id: String { file }
     var day: Date { Calendar.current.startOfDay(for: parseDate(savedAt) ?? .distantPast) }
@@ -299,7 +303,7 @@ private func runProcess(_ path: String, _ arguments: [String]) async -> ProcessO
     }
 }
 
-/// Runs rexurrect with --json and decodes stdout, or returns the CLI's error message.
+/// Runs rexrenew with --json and decodes stdout, or returns the CLI's error message.
 private func runCheckpointJSON<T: Decodable>(_ type: T.Type, _ arguments: [String]) async -> Result<T, Error> {
     let result = await runProcess(runnerPath, arguments + ["--json"])
     let data = Data(result.stdout.utf8)
@@ -308,7 +312,7 @@ private func runCheckpointJSON<T: Decodable>(_ type: T.Type, _ arguments: [Strin
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .first { !$0.isEmpty } ?? "CLI exited with status \(result.code)"
     let message = (try? JSONDecoder().decode(CLIError.self, from: data))?.error ?? fallback
-    return .failure(NSError(domain: "Rexurrect", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
+    return .failure(NSError(domain: "Rexrenew", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
 }
 
 private let isoParser: ISO8601DateFormatter = {
@@ -326,6 +330,43 @@ private func describe(_ date: Date?) -> String {
     return formatter.string(from: date)
 }
 
+// A search narrows every selection action, including Resume. Clearing it
+// brings back the previous choices outside the filter.
+struct OutlineSelection {
+    var query = ""
+    var selected: Set<String> = []
+    var collapsed: Set<String> = []
+    var expanded: Set<String> = []
+
+    init(_ items: [PlanItem] = []) {
+        selected = Set(items.filter { $0.action == "run" && !["relaunch", "continue"].contains($0.source) }.compactMap(\.blockId))
+    }
+
+    func visible(_ items: [PlanItem]) -> [PlanItem] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return items }
+        return items.filter { item in
+            [item.sessionLabel, item.windowLabel, item.program, item.command].contains { $0.localizedCaseInsensitiveContains(term) }
+        }
+    }
+
+    func eligible(_ items: [PlanItem]) -> Set<String> {
+        Set(items.filter { $0.action == "run" || $0.reason == "closed" }.compactMap(\.blockId))
+    }
+
+    mutating func toggle(_ items: [PlanItem]) {
+        let ids = eligible(items)
+        if ids.isSubset(of: selected) { selected.subtract(ids) }
+        else { selected.formUnion(ids) }
+    }
+
+    func chosen(_ items: [PlanItem]) -> [PlanItem] {
+        visible(items).filter { item in
+            (item.action == "run" || item.reason == "closed") && item.blockId.map(selected.contains) == true
+        }
+    }
+}
+
 // MARK: - Model
 
 @MainActor
@@ -335,6 +376,10 @@ final class CheckpointModel: ObservableObject {
     @Published var status: CheckpointStatus?
     @Published var plan: RestoreResult?
     @Published private(set) var checkpoints: [CheckpointSummary] = []
+    @Published var outline = OutlineSelection()
+    @Published private(set) var pins: [CheckpointSummary] = []
+    var chosen: [PlanItem] { outline.chosen(plan?.items ?? []) }
+    var currentPin: CheckpointSummary? { pins.first { $0.file == plan?.file } }
     private var selection: CheckpointSelection = .latest
     @Published var planError: String?
     @Published var lastMessage: String?
@@ -463,7 +508,7 @@ final class CheckpointModel: ObservableObject {
     }
 
     /// Older installs wrote loose plists to ~/Library/LaunchAgents, which System Settings lists
-    /// as anonymous "rexurrect-run" items. Move each one that is on into this app.
+    /// as anonymous "rexrenew-run" items. Move each one that is on into this app.
     /// `install.sh --auto-restore` asks for auto-restore through the wantsAutoRestore default.
     private func adoptLegacyAgents() {
         // Right after the loose copy goes, status can still read .enabled from its old record,
@@ -485,7 +530,7 @@ final class CheckpointModel: ObservableObject {
         // to spawn the old registration (EX_CONFIG), and a register right after a loose copy was
         // removed can read .enabled without loading. Re-register on a new build or when launchd
         // doesn't have the job.
-        let build = Bundle.main.object(forInfoDictionaryKey: "RexurrectBuild") as? String ?? ""
+        let build = Bundle.main.object(forInfoDictionaryKey: "RexrenewBuild") as? String ?? ""
         let previousBuild = UserDefaults.standard.string(forKey: "registeredBuild")
         let upgradedBuild = previousBuild != nil && previousBuild != build
         for label in [autoSaveLabel, autoRestoreLabel] where BackgroundAgent.wanted(label) {
@@ -494,7 +539,7 @@ final class CheckpointModel: ObservableObject {
             BackgroundAgent.set(label, true)
             if !BackgroundAgent.isLoaded(label) {
                 BackgroundAgent.log.error("\(label, privacy: .public) still not loaded after registering")
-                lastMessage = "Background saving is off: open Login Items and allow Rexurrect"
+                lastMessage = "Background saving is off: open Login Items and allow Rexrenew"
             }
         }
         UserDefaults.standard.set(build, forKey: "registeredBuild")
@@ -624,6 +669,7 @@ final class CheckpointModel: ObservableObject {
     }
 
     func loadPlan(_ requested: CheckpointSelection? = nil) async {
+        let previousFile = plan?.file
         if let requested { selection = requested }
         planGeneration += 1
         let generation = planGeneration
@@ -638,6 +684,12 @@ final class CheckpointModel: ObservableObject {
                 checkpoints = []
                 planError = error.localizedDescription
                 return
+            }
+            let pinned = await runCheckpointJSON([CheckpointSummary].self, ["checkpoints", "--pinned"])
+            guard generation == planGeneration else { return }
+            switch pinned {
+            case .success(let entries): pins = entries
+            case .failure(let error): pins = []; lastMessage = error.localizedDescription
             }
             var arguments = ["restore", "--include-shells"]
             switch selection {
@@ -654,6 +706,11 @@ final class CheckpointModel: ObservableObject {
             guard generation == planGeneration else { return }
             switch result {
             case .success(let value):
+                if previousFile != value.file || requested != nil {
+                    outline = OutlineSelection(value.items)
+                } else {
+                    outline.selected.formIntersection(outline.eligible(value.items))
+                }
                 plan = value
                 planError = nil
             case .failure(let error):
@@ -663,15 +720,57 @@ final class CheckpointModel: ObservableObject {
         }
     }
 
-    func applyRestore(reopenClosed: Bool = false) async {
-        guard !mutatingOperationInFlight, let file = plan?.file else { return }
+    func changePin() {
+        guard !isBusy, let current = plan else { return }
+        let alert = NSAlert()
+        let name = NSTextField(frame: NSRect(x: 0, y: 0, width: 290, height: 24))
+        let removing = currentPin?.name
+        if let removing {
+            alert.messageText = "Unpin “\(removing)”?"
+            alert.informativeText = "This removes the permanent copy. Regular checkpoint history is unchanged."
+            alert.addButton(withTitle: "Unpin")
+        } else {
+            alert.messageText = "Pin this checkpoint"
+            alert.informativeText = "Keep the entire checkpoint until you unpin it, including panes outside the current selection."
+            name.placeholderString = "Before update"
+            alert.accessoryView = name
+            alert.window.initialFirstResponder = name
+            alert.addButton(withTitle: "Pin")
+        }
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let title = removing ?? name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { lastMessage = "Enter a checkpoint name."; return }
+        Task {
+            guard !isBusy, plan?.file == current.file else { return }
+            await withBusy {
+                let args = removing == nil ? ["pin", title, current.file] : ["unpin", title]
+                switch await runCheckpointJSON([String:String].self, args) {
+                case .success(let result):
+                    lastMessage = removing == nil ? "Pinned \(title)" : "Unpinned \(title)"
+                    if let file = result["file"] { await loadPlan(.saved(file)) }
+                    else { await loadPlan(.latest) }
+                case .failure(let error): lastMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func applyRestore() async {
+        let targets = chosen
+        guard !isBusy, !mutatingOperationInFlight, let preview = plan, !targets.isEmpty else { return }
+        let blocks = targets.compactMap(\.blockId).map { "--block=" + $0 }
+        guard blocks.count == targets.count else { return }
+        let reopenClosed = targets.contains { $0.reason == "closed" }
+        let args = ["restore", preview.file, "--apply", "--saved-at=" + preview.savedAt] + blocks
+            + (reopenClosed ? ["--reopen-closed"] : [])
         mutatingOperationInFlight = true
         defer { finishMutation() }
         // Discard any pre-apply loadPlan() still in flight; this method reloads the plan on completion.
         planGeneration += 1
         await withBusy {
             await openRexIfClosed()
-            switch await runCheckpointJSON(RestoreResult.self, ["restore", file, "--apply"] + (reopenClosed ? ["--reopen-closed"] : [])) {
+            switch await runCheckpointJSON(RestoreResult.self, args) {
             case .success(let value):
                 let resumed = value.items.filter { $0.action == "run" }.count
                 let failures = value.items.filter { $0.reason == "failed" }
@@ -736,12 +835,12 @@ final class CheckpointModel: ObservableObject {
     private func presentRestoreWindow() {
         if restoreWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 820, height: 620),
+                contentRect: NSRect(x: 0, y: 0, width: 860, height: 640),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
-            window.title = "Restore Rex Sessions"
+            window.title = "Rexrenew"
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: RestoreView().environmentObject(self))
             window.center()
@@ -760,11 +859,16 @@ struct RestoreView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            if model.status?.shutdownFallback == true, model.status?.restoreFile == model.plan?.file {
+                Label("The last save before reboot contained only shells. Showing the previous conversations in those panes.", systemImage: "clock.arrow.circlepath")
+                    .foregroundStyle(.orange).font(.callout)
+            }
             if let error = model.planError {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
             }
             if let plan = model.plan {
                 SessionOutline(plan: plan)
+                    .disabled(model.isBusy)
                     .id(plan.file)
             } else {
                 Spacer()
@@ -777,6 +881,7 @@ struct RestoreView: View {
 
     private var checkpointTitle: String {
         guard let plan = model.plan else { return model.isBusy ? "Loading checkpoints…" : "Choose a checkpoint" }
+        if let pin = model.currentPin { return (pin.name ?? "Pinned") + " · " + pin.label }
         guard let entry = model.checkpoints.first(where: { $0.file == plan.file }) else {
             return "Checkpoint from \(describe(parseDate(plan.savedAt)))"
         }
@@ -799,12 +904,17 @@ struct RestoreView: View {
 
     private var checkpointMenu: some View {
         let newest = model.checkpoints.first
-        let recovery = model.checkpoints.first(where: { $0.beforeBoot })
+        let recovery = model.checkpoints.first(where: { $0.file == model.status?.restoreFile && $0.beforeBoot }) ?? model.checkpoints.first(where: { $0.beforeBoot })
         let others = model.checkpoints.filter { $0.file != newest?.file && $0.file != recovery?.file }
         let days = Dictionary(grouping: others.dropFirst(5), by: \.day)
         return Menu {
             if let newest { choice(newest, prefix: "Latest · ") }
             if let recovery, recovery.file != newest?.file { choice(recovery, prefix: "Before reboot · ") }
+            if !model.pins.isEmpty {
+                Section("Pinned") {
+                    ForEach(model.pins) { pin in choice(pin, prefix: (pin.name ?? "") + " · ") }
+                }
+            }
             if !others.isEmpty {
                 Divider()
                 ForEach(others.prefix(5)) { choice($0) }
@@ -820,42 +930,77 @@ struct RestoreView: View {
         } label: {
             Text(checkpointTitle).font(.headline)
         }
-        .fixedSize()
-        .disabled(model.isBusy || model.checkpoints.isEmpty)
+        .lineLimit(1)
+        .disabled(model.isBusy || (model.checkpoints.isEmpty && model.pins.isEmpty))
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Checkpoint").font(.headline)
-                checkpointMenu
+        HStack(spacing: 10) {
+            Image(systemName: "clock.arrow.circlepath").font(.title2).foregroundStyle(Color.accentColor)
+            checkpointMenu
+            Button { model.changePin() } label: {
+                Image(systemName: model.currentPin == nil ? "pin" : "pin.fill")
             }
+            .help(model.currentPin == nil ? "Pin entire checkpoint" : "Unpin checkpoint")
+            .disabled(model.isBusy || model.plan == nil)
+            Spacer()
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Find session, tab or agent", text: $model.outline.query).textFieldStyle(.plain)
+                if !model.outline.query.isEmpty {
+                    Button { model.outline.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("Clear search")
+                }
+            }
+            .padding(6).frame(width: 220)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
         }
     }
 
     private var footer: some View {
-        HStack {
-            if let message = model.lastMessage { Text(message).foregroundStyle(.secondary) }
+        let chosen = model.chosen
+        let closed = chosen.filter { $0.reason == "closed" }.count
+        return HStack {
+            if let message = model.lastMessage {
+                Text(message).lineLimit(2).foregroundStyle(.secondary).help(message)
+            } else if closed > 0 {
+                Text("Includes \(closed) previously closed").foregroundStyle(.orange)
+            } else {
+                Text(model.outline.query.isEmpty ? "Choose panes to resume" : "Only matching panes will resume")
+                    .foregroundStyle(.secondary)
+            }
             Spacer()
             if model.isBusy { ProgressView().controlSize(.small) }
-            Button(model.failedCount > 0 ? "Refresh to Retry" : "Refresh") { Task { await model.loadPlan() } }
-                .disabled(model.isBusy)
-            if model.closedCount > 0 {
-                // Tabs closed since the reboot stay closed unless asked for.
-                // Runs a full restore that also recreates the closed ones, so say so.
-                Button(model.pendingCount == 0
-                    ? "Reopen \(model.closedCount) Closed Pane\(model.closedCount == 1 ? "" : "s")"
-                    : "Resume All, Including \(model.closedCount) Closed") {
-                    Task { await model.applyRestore(reopenClosed: true) }
-                }
-                .disabled(model.isBusy)
-            }
-            Button(model.pendingCount == 0 ? "Nothing to Resume" : "Resume \(model.pendingCount) Pane\(model.pendingCount == 1 ? "" : "s")") {
+            Button("Refresh") { Task { await model.loadPlan() } }.disabled(model.isBusy)
+            Button(chosen.isEmpty ? "Resume Selected" : "Resume \(countLabel(chosen.count, "pane"))") {
                 Task { await model.applyRestore() }
             }
             .keyboardShortcut(.defaultAction)
-            .disabled(model.isBusy || model.pendingCount == 0)
+            .disabled(model.isBusy || chosen.isEmpty)
         }
+    }
+}
+
+private struct Pick: View {
+    @EnvironmentObject private var model: CheckpointModel
+    let items: [PlanItem]
+    let label: String
+
+    var body: some View {
+        let ids = model.outline.eligible(items)
+        let count = ids.intersection(model.outline.selected).count
+        let symbol = count == 0 ? "square" : count == ids.count ? "checkmark.square.fill" : "minus.square.fill"
+        return Button { model.outline.toggle(items) } label: {
+            Image(systemName: symbol).font(.system(size: 15))
+                .foregroundStyle(count == 0 ? Color.secondary : Color.accentColor)
+                .frame(width: 18, height: 20)
+        }
+        .buttonStyle(.plain)
+        .opacity(ids.isEmpty ? 0 : 1)
+        .disabled(ids.isEmpty)
+        .accessibilityLabel("Select \(label)")
+        .accessibilityValue("\(count) of \(ids.count)")
+        .help("Select or clear \(label)")
     }
 }
 
@@ -865,16 +1010,21 @@ private func countLabel(_ count: Int, _ noun: String) -> String {
 
 private struct SessionOutline: View {
     let plan: RestoreResult
-    @State private var collapsed: Set<String> = []
+    @EnvironmentObject private var model: CheckpointModel
+    private var collapsed: Set<String> { model.outline.collapsed }
 
     var body: some View {
+        let items = model.outline.visible(plan.items)
+        let sessions = SavedSession.group(items)
+        let tabs = sessions.reduce(0) { $0 + $1.tabs.count }
         VStack(spacing: 0) {
             HStack {
-                Text("\(countLabel(plan.sessions.count, "session")) · \(countLabel(plan.tabCount, "tab"))")
+                Pick(items: items, label: "all visible panes")
+                Text("\(countLabel(sessions.count, "session")) · \(countLabel(tabs, "tab")) · \(countLabel(items.count, "pane"))")
                     .fontWeight(.medium)
                 Spacer()
                 Button(collapsed.isEmpty ? "Collapse All" : "Expand All") {
-                    collapsed = collapsed.isEmpty ? Set(plan.sessions.map(\.id)) : []
+                    model.outline.collapsed = collapsed.isEmpty ? Set(sessions.map(\.id)) : []
                 }
                 .buttonStyle(.link)
             }
@@ -882,7 +1032,10 @@ private struct SessionOutline: View {
 
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(plan.sessions) { session in
+                    if sessions.isEmpty {
+                        ContentUnavailableView("No matching panes", systemImage: "magnifyingglass")
+                    }
+                    ForEach(sessions) { session in
                         Section {
                             if !collapsed.contains(session.id) {
                                 ForEach(session.tabs) { tab in
@@ -906,28 +1059,31 @@ private struct SessionOutline: View {
         let hidden = collapsed.contains(session.id)
         let panes = session.tabs.flatMap(\.panes)
         let failures = panes.filter { $0.reason == "failed" }.count
-        let pending = panes.filter { $0.action == "run" }.count
-        return Button {
-            if hidden { collapsed.remove(session.id) } else { collapsed.insert(session.id) }
-        } label: {
-            HStack(spacing: 9) {
-                Chevron(expanded: !hidden)
-                Text(session.name).font(.headline).lineLimit(1).help(session.name)
-                Text(countLabel(session.tabs.count, "tab")).foregroundStyle(.secondary)
-                Spacer()
-                if failures > 0 {
-                    Text("\(failures) failed").foregroundStyle(.red)
+        let pending = model.outline.chosen(panes).count
+        return HStack(spacing: 8) {
+            Pick(items: panes, label: session.name)
+            Button {
+                if hidden { model.outline.collapsed.remove(session.id) } else { model.outline.collapsed.insert(session.id) }
+            } label: {
+                HStack(spacing: 9) {
+                    Chevron(expanded: !hidden)
+                    Text(session.name).font(.headline).lineLimit(1).help(session.name)
+                    Text(countLabel(session.tabs.count, "tab")).foregroundStyle(.secondary)
+                    Spacer()
+                    if failures > 0 {
+                        Text("\(failures) failed").foregroundStyle(.red)
+                    }
+                    if pending > 0 {
+                        Text("\(pending) selected").foregroundStyle(Color.accentColor)
+                    }
                 }
-                if pending > 0 {
-                    Text("\(pending) to resume").foregroundStyle(Color.accentColor)
-                }
+                .frame(height: 36)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 13)
-            .frame(height: 36)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityValue(hidden ? "Collapsed" : "Expanded")
         }
-        .buttonStyle(.plain)
-        .accessibilityValue(hidden ? "Collapsed" : "Expanded")
+        .padding(.horizontal, 12)
         .background(Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .bottom) { Divider() }
     }
@@ -953,6 +1109,7 @@ private struct TabRow: View {
             PaneRow(title: tab.title, item: tab.panes[0])
         } else {
             HStack(spacing: 8) {
+                Pick(items: tab.panes, label: tab.title)
                 Image(systemName: "rectangle.split.2x1").foregroundStyle(.secondary)
                 Text(tab.title).fontWeight(.medium).lineLimit(1).help(tab.title)
                 Text(countLabel(tab.panes.count, "pane")).foregroundStyle(.secondary)
@@ -972,14 +1129,19 @@ private struct TabRow: View {
 private struct PaneRow: View {
     let title: String
     let item: PlanItem
-    @State private var expanded = false
+    @EnvironmentObject private var model: CheckpointModel
+    private var expanded: Bool { model.outline.expanded.contains(item.id) }
+    private var checked: Bool { item.blockId.map(model.outline.selected.contains) == true }
 
     private var status: (label: String, icon: String, color: Color) {
-        if item.action == "run" { return ("Will resume", "play.circle.fill", .accentColor) }
+        if item.action == "run" {
+            if item.source == "relaunch" || item.source == "continue" { return ("Review", "exclamationmark.triangle", .orange) }
+            return checked ? ("Will resume", "play.circle.fill", .accentColor) : ("Available", "play.circle", .secondary)
+        }
         if item.source == "shell" { return ("Shell only", "terminal", .secondary) }
         switch item.reason {
         case "failed": return ("Failed", "exclamationmark.circle", .red)
-        case "closed": return ("Closed", "minus.circle", .secondary)
+        case "closed": return checked ? ("Will reopen", "arrow.uturn.left", .orange) : ("Closed", "minus.circle", .secondary)
         case "open": return ("Already open", "checkmark.circle", .green)
         case "running": return ("Running", "checkmark.circle", .green)
         case "resumed": return ("Resumed", "checkmark.circle", .green)
@@ -990,28 +1152,30 @@ private struct PaneRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button {
-                expanded.toggle()
-            } label: {
-                HStack(spacing: 9) {
-                    Chevron(expanded: expanded)
-                    Text(title).lineLimit(1).truncationMode(.tail).help(title)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(item.program).foregroundStyle(.secondary).lineLimit(1)
-                        .frame(width: 104, alignment: .leading)
-                    HStack(spacing: 6) {
-                        Image(systemName: status.icon).foregroundStyle(status.color)
-                        Text(status.label)
+            HStack(spacing: 8) {
+                Pick(items: [item], label: title)
+                Button {
+                    if expanded { model.outline.expanded.remove(item.id) } else { model.outline.expanded.insert(item.id) }
+                } label: {
+                    HStack(spacing: 9) {
+                        Chevron(expanded: expanded)
+                        Text(title).lineLimit(1).truncationMode(.tail).help(title)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(item.program).foregroundStyle(.secondary).lineLimit(1)
+                            .frame(width: 104, alignment: .leading)
+                        HStack(spacing: 6) {
+                            Image(systemName: status.icon).foregroundStyle(status.color)
+                            Text(status.label)
+                        }
+                        .frame(width: 112, alignment: .leading)
                     }
-                    .frame(width: 112, alignment: .leading)
+                    .frame(minHeight: 22)
+                    .contentShape(Rectangle())
                 }
-                .frame(minHeight: 22)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                .help(item.detail)
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            .help(item.detail)
-
             if item.reason == "failed" || expanded || (item.action == "skip" && item.reason == nil && item.source != "shell") {
                 Text(item.detail)
                     .font(.callout)
@@ -1045,6 +1209,9 @@ struct MenuContent: View {
     var body: some View {
         let saved = parseDate(model.status?.latestSavedAt)
         Text("Last saved \(describe(saved)) · \(model.status?.latestPanes ?? 0) panes")
+        if let status = model.status, let verified = status.verifiedChats, let review = status.reviewNeeded {
+            Text("\(verified) verified · \(review) for review")
+        }
         if let message = model.lastMessage { Text(message) }
         if model.status?.saveHeld != nil {
             Text("Save held: most agent panes are gone. Restore them, or save anyway.")
@@ -1069,7 +1236,7 @@ struct MenuContent: View {
         if model.autoSaveEnabled || model.autoRestoreEnabled {
             Text("Saving and restore keep running after you quit")
         }
-        Button("Quit Rexurrect") { NSApp.terminate(nil) }
+        Button("Quit Rexrenew") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
 }
@@ -1085,7 +1252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct RexurrectApp: App {
+struct RexrenewApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @ObservedObject private var model = CheckpointModel.shared
 

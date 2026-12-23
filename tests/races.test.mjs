@@ -28,10 +28,10 @@ async function waitForFile(file, timeoutMs = 5000) {
 }
 
 function sandbox(t, panes = [pane]) {
-  const home = mkdtempSync(join(tmpdir(), "rexurrect-race-"));
+  const home = mkdtempSync(join(tmpdir(), "rexrenew-race-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const state = join(home, ".local/state/rexurrect");
-  for (const dir of [state, join(home, ".codex"), join(home, ".config/rexurrect")]) mkdirSync(dir, { recursive: true });
+  const state = join(home, ".local/state/rexrenew");
+  for (const dir of [state, join(home, ".codex"), join(home, ".config/rexrenew")]) mkdirSync(dir, { recursive: true });
   const put = (file, data) => writeFileSync(join(state, file), typeof data === "string" ? data : JSON.stringify(data));
   const read = (file) => JSON.parse(readFileSync(join(state, file), "utf8"));
   put(dated, { savedAt, panes });
@@ -49,7 +49,7 @@ function sandbox(t, panes = [pane]) {
     raceHook ? join(import.meta.dirname, "race-hooks.mjs") : join(import.meta.dirname, "fake-rex.mjs");
 
   const spawnCli = (fixture, raceHook, ...args) => {
-    const child = spawn(process.execPath, ["--no-warnings", "--import", preload(raceHook), join(import.meta.dirname, "../bin/rexurrect.ts"), ...args], {
+    const child = spawn(process.execPath, ["--no-warnings", "--import", preload(raceHook), join(import.meta.dirname, "../bin/rexrenew.ts"), ...args], {
       env: makeEnv(fixture, raceHook),
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -65,7 +65,7 @@ function sandbox(t, panes = [pane]) {
   };
 
   const runSync = (fixture, raceHook, ...args) => {
-    const res = spawnSync(process.execPath, ["--no-warnings", "--import", preload(raceHook), join(import.meta.dirname, "../bin/rexurrect.ts"), ...args], {
+    const res = spawnSync(process.execPath, ["--no-warnings", "--import", preload(raceHook), join(import.meta.dirname, "../bin/rexrenew.ts"), ...args], {
       env: makeEnv(fixture, raceHook),
       timeout: 10_000,
       encoding: "utf8",
