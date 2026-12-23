@@ -1,7 +1,7 @@
 # Shared by the source and disk image installers.
 guard_install_paths() {
   local file
-  for file in "$bin_dir"/rexrenew-{run,argv,node,uninstall} "$bin_dir/rexrenew.ts" "$state_dir/install.json" "$state_dir/packaged" "$state_dir/source"; do
+  for file in "$bin_dir"/rexrenew-{run,argv,node,uninstall} "$bin_dir/rexrenew.ts" "$state_dir/install.json" "$state_dir/legacy-location" "$state_dir/packaged" "$state_dir/source"; do
     if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
       echo "Refusing to replace $file" >&2
       return 1

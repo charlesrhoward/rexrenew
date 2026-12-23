@@ -68,7 +68,7 @@ The installer keeps the existing app or CLI mode. Use `--app` to switch a CLI in
 
 ### Upgrading from Rexurrect
 
-Run `./install.sh` from this checkout. It recognizes the old project runner, copies readable checkpoints, exclusions and recovery records once, and leaves the original data in place. The app keeps its internal macOS identifier and job labels to preserve login preferences. The installer retires the old command symlink only when it points to this project's runner. Update your own scripts to use `rexrenew`.
+Run `./install.sh` from this checkout. It recognizes the old project runner, copies readable checkpoints, exclusions and recovery records once, and leaves the original data in place. The app keeps its internal macOS identifier and job labels to preserve login preferences. On macOS 26 and later, upgrades also preserve the original registered bundle location. Open the Rexrenew.app link and keep its Rexurrect.app target in place. The installer retires the old command symlink only when it points to this project's runner. Update your own scripts to use `rexrenew`.
 
 Confirm the expected checkpoint date and job settings with `rexrenew status` and the app menu. The old state directory is a separate backup and no longer follows the retention schedule.
 

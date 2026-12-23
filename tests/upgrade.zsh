@@ -19,7 +19,12 @@ export PATH="$T/stub:$PATH"
 ./install.sh --app
 app="$HOME/Applications/Rexrenew.app"
 codesign --verify --strict "$app"
-[[ ! -d "$HOME/Applications/Rexurrect.app" && -f "$HOME/.local/state/rexrenew/latest.json" && ! -L "$HOME/.local/bin/rexurrect" ]]
+if (( $(sw_vers -productVersion | cut -d. -f1) >= 26 )); then
+  [[ -L "$app" && "$(readlink "$app")" == Rexurrect.app ]]
+else
+  [[ ! -d "$HOME/Applications/Rexurrect.app" ]]
+fi
+[[ -f "$HOME/.local/state/rexrenew/latest.json" && ! -L "$HOME/.local/bin/rexurrect" ]]
 for file in "$app"/Contents/Library/LaunchAgents/*.plist; do
  if (( $(sw_vers -productVersion | cut -d. -f1) >= 26 )); then
    program="$app/$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$file")"
@@ -32,5 +37,5 @@ cmp "$HOME/.config/rexurrect/exclude" "$HOME/.config/rexrenew/exclude"
 cmp "$HOME/.local/state/rexurrect/latest.json" "$HOME/.local/state/rexrenew/latest.json"
 "$HOME/.local/bin/rexrenew" checkpoints --json | grep -q '2026-10-10T12:00:00.000Z'
 "$HOME/.local/bin/rexrenew" version | grep -q '^rexrenew .*app + CLI'
-grep -q '^open -g .*Rexrenew.app' "$HOME/calls.log"
+grep -Eq '^open -g .*Rex(renew|urrect).app' "$HOME/calls.log"
 echo 'PASS signed Mac upgrade, login agent paths, legacy data and CLI'

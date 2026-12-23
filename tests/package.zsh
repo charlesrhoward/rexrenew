@@ -27,6 +27,9 @@ for name in pgrep node swiftc clang xcrun iconutil git; do print '#!/bin/sh\nexi
 print '#!/bin/sh\necho 27.3' > "$tmp/stubs/sw_vers"
 chmod +x "$tmp"/stubs/*
 export PATH="$tmp/stubs:/usr/bin:/bin:/usr/sbin:/sbin"
+legacy="$HOME/Applications/Rexurrect.app"
+mkdir -p "$legacy/Contents"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string io.github.charlesrhoward.rexurrect' "$legacy/Contents/Info.plist" >/dev/null
 print "foreign" > "$bin/rexrenew"
 if "$src/install.sh" --app >/dev/null 2>&1; then exit 1; fi
 [[ $(<"$bin/rexrenew") == foreign ]]
@@ -36,7 +39,8 @@ if "$src/install.sh" --app >/dev/null 2>&1; then exit 1; fi
 [[ ! -d "$app" && ! -L "$bin/rexrenew" && ! -e "$bin/rexrenew-node" ]]
 print '#!/bin/sh\nexit 0' > "$tmp/stubs/open"
 "$src/install.sh" --app
-codesign --verify --strict "$app"
+[[ -L "$app" && "$(readlink "$app")" == Rexurrect.app ]]
+codesign --verify --strict "$legacy"
 for job in "$app/Contents/Library/LaunchAgents/"*.plist; do
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$job")" == Contents/Resources/rexrenew-agent ]]
 done
@@ -58,9 +62,10 @@ unlink "$state/save.lock"
 print '#!/bin/sh\n[ "$1" = "--unregister" ]' > "$app/Contents/MacOS/Rexrenew"
 chmod +x "$app/Contents/MacOS/Rexrenew"
 "$bin/rexrenew" uninstall --yes
-[[ ! -e "$app" && ! -e "$bin/rexrenew" && ! -L "$bin/rexrenew" && ! -e "$bin/rexrenew-node" && ! -e "$state/install.json" ]]
+[[ ! -e "$app" && ! -L "$app" && ! -e "$legacy" && ! -e "$bin/rexrenew" && ! -L "$bin/rexrenew" && ! -e "$bin/rexrenew-node" && ! -e "$state/install.json" ]]
 [[ -f "$state/pins/Keep me.json" && -f "$state/latest.json" && -f "$HOME/.config/rexrenew/exclude" ]]
 "$src/bin/rexrenew-uninstall" --yes
 "$src/install.sh" --app
+[[ -L "$app" && -d "$legacy" ]]
 "$bin/rexrenew" checkpoints --pinned | grep -q 'Keep me'
 echo "PASS mounted package, offline install, collision, busy guard, uninstall, preserve data and reinstall"

@@ -17,6 +17,11 @@ fi
   { echo "Missing installation receipt. Reinstall first." >&2; exit 1; }
 [[ ! -e "$state/restore.lock" && ! -e "$state/save.lock" ]] ||
   { echo "Recovery is locked. Try again after it finishes." >&2; exit 1; }
+link=""
+if [[ -L "$app" && "$(readlink "$app")" == Rexurrect.app && -f "$state/legacy-location" ]]; then
+  link="$app"
+  app="$HOME/Applications/Rexurrect.app"
+fi
 if [[ -e "$app" || -L "$app" ]]; then
   [[ ! -L "$app" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == "$id" ]] ||
     { echo "Unexpected app bundle. Nothing removed." >&2; exit 1; }
@@ -35,6 +40,7 @@ for job in autosave autorestore; do
   fi
 done
 if [[ -d "$app" ]]; then rm -r "$app"; fi
+if [[ -n "$link" ]]; then unlink "$link"; fi
 if [[ -L "$bin/rexrenew" && "$(readlink "$bin/rexrenew")" == "$bin/rexrenew-run" ]]; then
   unlink "$bin/rexrenew"
 fi

@@ -129,6 +129,25 @@ if [[ -e "$target" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 
   echo "Refusing to replace an unrelated app at $target" >&2
   exit 1
 fi
+# Background Task Management on macOS 27 binds an existing local installation
+# to its original bundle path across upgrades, even after unregistering it.
+# Keep that location and expose the new name via a relative launch link.
+launch_link=""
+if (( major >= 26 )) && [[ -n "$legacy" || -f "$state_dir/legacy-location" ]]; then
+  old_path="$HOME/Applications/Rexurrect.app"
+  if [[ -L "$old_path" || ( -e "$old_path" && -z "$legacy" ) ]]; then
+    echo "Unexpected bundle at $old_path" >&2
+    exit 1
+  fi
+  if [[ ! -e "$target" || ( -L "$target" && "$(readlink "$target")" == Rexurrect.app ) ]]; then
+    launch_link="$target"
+    target="$old_path"
+  fi
+fi
+if [[ -L "$target" || ( -n "$launch_link" && -L "$launch_link" && "$(readlink "$launch_link")" != Rexurrect.app ) ]]; then
+  echo "Unexpected application symlink. Installation stopped." >&2
+  exit 1
+fi
 # Finish the entire build before disturbing the previous installation.
 running() { pgrep -x Rexrenew >/dev/null || { [[ -n "$legacy" ]] && pgrep -x Rexurrect >/dev/null; }; }
 previous=""
@@ -153,9 +172,11 @@ fi
 
 # Keep both halves of the previous install until the new app has opened.
 activated=0
+linked=0
 finish_install() {
   trap - EXIT
   if (( ! activated )); then
+    if (( linked )); then unlink "$launch_link"; fi
     if [[ ! -d "$app" && -d "$target" ]]; then mv "$target" "$build_dir/failed"; fi
     if [[ -d "$build_dir/previous" ]]; then mv "$build_dir/previous" "$previous"; fi
     for name in $installed_files; do
@@ -173,6 +194,13 @@ mv "$build_dir/rexrenew-argv" "$bin_dir/rexrenew-argv"
 copy_commands "$source_dir/../bin" "$build_dir"
 if [[ -n "$previous" ]]; then mv "$previous" "$build_dir/previous"; fi
 mv "$app" "$target"
+if [[ -n "$launch_link" ]]; then
+  if [[ ! -L "$launch_link" ]]; then
+    ln -s Rexurrect.app "$launch_link"
+    linked=1
+  fi
+  touch "$state_dir/legacy-location"
+fi
 open -g "$target"
 activated=1
 echo "Built and launched $target"
