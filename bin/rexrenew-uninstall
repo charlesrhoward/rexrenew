@@ -1,0 +1,50 @@
+#!/bin/zsh
+# Per-user uninstall. Never removes checkpoints, pins, exclusions, Rex or other apps.
+set -euo pipefail
+[[ "$#" == 1 && "$1" == --yes ]] || {
+  echo "Run rexrenew uninstall --yes to remove the app, CLI and jobs. Local checkpoints and preferences will be kept." >&2
+  exit 2
+}
+app="$HOME/Applications/Rexrenew.app"
+bin="$HOME/.local/bin"
+state="$HOME/.local/state/rexrenew"
+id=io.github.charlesrhoward.rexurrect
+if [[ ! -f "$state/install.json" && ! -e "$app" && ! -e "$bin/rexrenew-run" ]]; then
+  echo "Rexrenew is already uninstalled."
+  exit 0
+fi
+[[ -d "$state" && ! -L "$state" && -f "$state/install.json" && ! -L "$state/install.json" ]] ||
+  { echo "Missing installation receipt. Reinstall first." >&2; exit 1; }
+[[ ! -e "$state/restore.lock" && ! -e "$state/save.lock" ]] ||
+  { echo "Recovery is locked. Try again after it finishes." >&2; exit 1; }
+link=""
+if [[ -L "$app" && "$(readlink "$app")" == Rexurrect.app && -f "$state/legacy-location" ]]; then
+  link="$app"
+  app="$HOME/Applications/Rexurrect.app"
+fi
+if [[ -e "$app" || -L "$app" ]]; then
+  [[ ! -L "$app" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == "$id" ]] ||
+    { echo "Unexpected app bundle. Nothing removed." >&2; exit 1; }
+  if pgrep -x Rexrenew >/dev/null; then
+    osascript -e "tell application id \"$id\" to quit"
+    for _ in {1..20}; do pgrep -x Rexrenew >/dev/null || break; sleep 0.25; done
+    if pgrep -x Rexrenew >/dev/null; then echo "Quit Rexrenew and retry." >&2; exit 1; fi
+  fi
+  "$app/Contents/MacOS/Rexrenew" --unregister
+fi
+for job in autosave autorestore; do
+  plist="$HOME/Library/LaunchAgents/$id.$job.plist"
+  if [[ -f "$plist" && ! -L "$plist" ]] && grep -Fq "$bin/rexrenew-run" "$plist"; then
+    launchctl bootout "gui/$UID/$id.$job" 2>/dev/null || true
+    unlink "$plist"
+  fi
+done
+if [[ -d "$app" ]]; then rm -r "$app"; fi
+if [[ -n "$link" ]]; then unlink "$link"; fi
+if [[ -L "$bin/rexrenew" && "$(readlink "$bin/rexrenew")" == "$bin/rexrenew-run" ]]; then
+  unlink "$bin/rexrenew"
+fi
+for file in "$bin"/rexrenew-{argv,run,node,uninstall} "$bin/rexrenew.ts" "$state"/{health.json,source,packaged,install.json}; do
+  if [[ -f "$file" && ! -L "$file" ]]; then unlink "$file"; fi
+done
+echo "Rexrenew removed. Checkpoints, exclusions and preferences kept."

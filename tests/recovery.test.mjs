@@ -12,6 +12,7 @@ const newBlock = "block:10000000-0000-4000-8000-000000000003";
 const lost = "block:10000000-0000-4000-8000-000000000004";
 const current = "10000000-0000-4000-8000-000000000005";
 const previous = "10000000-0000-4000-8000-000000000006";
+const kimiSession = `session_${current}`;
 const boot = Math.floor(Date.now() / 1000) - 180;
 const pane = { sessionId, blockId, sessionLabel: "Work", windowLabel: "Tab", windowId: "win", cwd: "/tmp",
   title: "Current task", program: "codex", source: "codex-title", resume: ["codex", "resume", current] };
@@ -19,19 +20,19 @@ const savedAt = "2000-01-01T00:00:00.000Z";
 const dated = "checkpoint-2000-01-01T00-00-00-000Z.json";
 
 function sandbox(t, panes = [pane]) {
-  const home = mkdtempSync(join(tmpdir(), "rexurrect-"));
+  const home = mkdtempSync(join(tmpdir(), "rexrenew-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const state = join(home, ".local/state/rexurrect");
-  for (const dir of [state, join(home, ".codex"), join(home, ".config/rexurrect")]) mkdirSync(dir, { recursive: true });
+  const state = join(home, ".local/state/rexrenew");
+  for (const dir of [state, join(home, ".codex"), join(home, ".config/rexrenew")]) mkdirSync(dir, { recursive: true });
   const put = (file, data) => writeFileSync(join(state, file), typeof data === "string" ? data : JSON.stringify(data));
   const read = (file) => JSON.parse(readFileSync(join(state, file), "utf8"));
-  const exclude = (rule) => writeFileSync(join(home, ".config/rexurrect/exclude"), rule);
+  const exclude = (rule) => writeFileSync(join(home, ".config/rexrenew/exclude"), rule);
   const calls = () => existsSync(join(home, "calls")) ? readFileSync(join(home, "calls"), "utf8").trim().split("\n").map(JSON.parse) : [];
   put(dated, { savedAt, panes });
   put("latest.json", { savedAt, panes });
   const run = (fixture, ...args) => {
     const child = spawnSync(process.execPath, ["--no-warnings", "--import", join(import.meta.dirname, "fake-rex.mjs"),
-      join(import.meta.dirname, "../bin/rexurrect.ts"), ...args], {
+      join(import.meta.dirname, "../bin/rexrenew.ts"), ...args], {
       env: { HOME: home, PATH: home, ...(fixture.env ?? {}), FIXTURE: JSON.stringify({ sessionId, blockId, newBlock, boot, ...fixture }) },
       timeout: 10000, encoding: "utf8",
     });
@@ -165,6 +166,39 @@ test("save keeps Codex flag values and strips replay selectors, prompt and arbit
   assert.deepEqual(s.read("latest.json").panes[0].resume, [
     "codex", "resume", current, "--model", "modelA", "--profile", "profileA", "-s", "read-only", "--enable", "feature", "--no-alt-screen",
   ]);
+});
+
+test("manual history starts at the newest save while login still restores the pre-boot panes", (t) => {
+  const s = sandbox(t);
+  const recent = new Date().toISOString();
+  const file = "checkpoint-" + recent.replace(/[:.]/g, "-") + ".json";
+  const snapshot = { savedAt: recent, panes: [{ ...pane, resume: ["codex", "resume", previous] }] };
+  s.put(file, snapshot);
+  s.put("checkpoint-broken.json", "{");
+  // An interrupted save left latest.json behind the newest dated file.
+  const history = s.run({}, "checkpoints", "--json").json;
+  assert.deepEqual(history, [
+    { file: join(s.state, file), savedAt: recent, panes: 1, beforeBoot: false },
+    { file: join(s.state, dated), savedAt, panes: 1, beforeBoot: true },
+  ]);
+  assert.equal(existsSync(join(s.state, "open-since-boot.json")), false);
+  s.put("latest.json", snapshot);
+  assert.deepEqual(s.run({}, "checkpoints", "--json").json, history);
+  assert.equal(s.restore({}, history[0].file).json.savedAt, recent);
+  assert.equal(s.restore().json.savedAt, savedAt);
+  assert.deepEqual(s.calls(), []);
+  assert.equal(s.run({}, "autorestore").code, 0);
+  assert.ok(s.calls()[0].at(-1).includes(current));
+});
+
+test("history pins a mirror-only save and keeps the preview stable across autosaves", (t) => {
+  const s = sandbox(t);
+  s.put(dated, "{");
+  const [entry] = s.run({}, "checkpoints", "--json").json;
+  assert.equal(entry.file, join(s.state, dated));
+  s.put("latest.json", { savedAt: new Date().toISOString(), panes: [pane] });
+  assert.equal(s.restore({}, entry.file).json.savedAt, savedAt);
+  assert.deepEqual(s.calls(), []);
 });
 
 test("invalid latest and broken dated snapshots are bypassed and a new save repairs latest", (t) => {
@@ -732,7 +766,7 @@ test("printRestore escapes control characters in labels and skipped commands", (
       resume: ["codex", "resume", current, "--model", "bad\x1b]0;pwn\x07\x9bmodel"],
     },
   ]);
-  // Trigger both unsafe-chars skip and "this pane is running rexurrect" skip path.
+  // Trigger both unsafe-chars skip and "this pane is running rexrenew" skip path.
   for (const env of [{}, { REX_BLOCK: blockId }]) {
     const res = s.run({ env }, "restore");
     assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(res.out), false, `raw control byte in output: ${JSON.stringify(res.out)}`);
@@ -796,19 +830,38 @@ test("pwd null falls back to home, empty pwd is rejected, and empty ps output fa
   assert.match(badPwd.error, /last checkpoint stands/);
 });
 
-test("Kimi -S and --session flags prevent duplicate restores", (t) => {
+test("Kimi -r, -S and --session flags prevent duplicate restores", (t) => {
   for (const resume of [
+    ["kimi", "-r", kimiSession],
+    ["kimi", "-S", kimiSession],
+    ["kimi", "--session", kimiSession],
+    ["kimi", `--session=${kimiSession}`],
+    ["kimi", `-S=${kimiSession}`],
     ["kimi", "-S", current],
-    ["kimi", "--session", current],
-    ["kimi", `--session=${current}`],
-    ["kimi", `-S=${current}`],
   ]) {
     const s = sandbox(t, [{ ...pane, blockId: lost, program: "kimi", source: "rex", resume }]);
-    const fixture = { program: "kimi", exact: ["kimi", "-S", current] };
+    const fixture = { program: "kimi", exact: ["kimi", "-S", resume.includes(current) ? current : kimiSession] };
     assert.match(s.restore(fixture).json.items[0].detail, /already open/);
     assert.equal(s.restore(fixture, "--apply").code, 0);
     assert.deepEqual(s.calls(), []);
   }
+});
+
+test("a Kimi session name is a verified conversation: login restore resumes it, and Rex's record shows it open", (t) => {
+  const saved = { ...pane, blockId: lost, program: "kimi", source: "rex", resume: ["kimi", "-r", kimiSession] };
+  const atLogin = sandbox(t, [saved]);
+  assert.equal(atLogin.restore().json.items[0].requiresReview, false);
+  assert.equal(atLogin.status().reviewNeeded, 0);
+  assert.equal(atLogin.run({}, "autorestore").code, 0);
+  assert.ok(atLogin.calls().some((call) => call.at(-1).includes(`kimi -r ${kimiSession}`)));
+
+  // Kimi started without a session shows no id in ps; only Rex's record names the open one.
+  const stillOpen = sandbox(t, [saved]);
+  const fixture = { program: "kimi", exact: ["kimi", "--auto"], records: [{ chosen: true, command: ["kimi", "-r", kimiSession] }] };
+  assert.match(stillOpen.restore(fixture).json.items[0].detail, /already open/);
+  // Only Kimi names sessions this way; the same text after another program's flag proves nothing.
+  const other = sandbox(t, [{ ...saved, program: "vim", resume: ["vim", "-r", kimiSession] }]);
+  assert.equal(other.restore().json.items[0].requiresReview, true);
 });
 
 test("dash-prefixed window and session labels never break rex new or window new flag parsing", (t) => {
@@ -908,6 +961,43 @@ test("after a Rex restart a save that loses most agent panes is held; panes stil
   assert.deepEqual(forced.read("latest.json").panes.map((p) => p.blockId), [blockId, gone[0]]);
 });
 
+test("moving a pane between identically named tabs or sessions updates the checkpoint", (t) => {
+  const s = sandbox(t);
+  addThreads(s);
+  const fixture = { program: "codex", title: "Current task | work" };
+  assert.equal(s.run(fixture, "save").code, 0);
+  for (const key of ["windowId", "sessionId"]) {
+    const saved = s.read("latest.json");
+    const original = saved.panes[0][key];
+    saved.panes[0][key] = "previous";
+    s.put("latest.json", saved);
+    s.put("checkpoint-" + saved.savedAt.replace(/[:.]/g, "-") + ".json", saved);
+    assert.equal(s.run(fixture, "save").code, 0);
+    assert.equal(s.read("latest.json").panes[0][key], original);
+  }
+});
+
+test("the app can distinguish same-named sessions and tabs, split panes and plain shells", (t) => {
+  const shell = { ...pane, program: "shell", source: "shell", resume: null };
+  const s = sandbox(t, [
+    pane,
+    { ...shell, blockId: lost },
+    { ...shell, blockId: "another", windowId: "second" },
+    { ...shell, blockId: "elsewhere", sessionId: "other-session", windowId: "third" },
+    { ...shell, blockId: "legacy", windowId: undefined, windowLabel: "Window aaaa1111" },
+  ]);
+  const preview = s.restore({}, "--include-shells").json;
+  assert.deepEqual(preview.items.map(i => [i.sessionId, i.windowId, i.blockId]), [
+    [sessionId, "win", blockId], [sessionId, "win", lost], [sessionId, "second", "another"],
+    ["other-session", "third", "elsewhere"], [sessionId, undefined, "legacy"],
+  ]);
+  assert.ok(preview.items.slice(1).every(i => i.action === "skip" && i.command === ""));
+  assert.deepEqual(s.restore().json.items, preview.items.slice(0, 1));
+  assert.deepEqual(s.calls(), []);
+  assert.equal(s.restore({}, "--include-shells", "--apply").json.items.length, 1);
+  assert.equal(s.calls().length, 1);
+});
+
 test("restore leaves an unnamed tab unnamed and puts split panes back side by side", (t) => {
   const windowId = "window:10000000-0000-4000-8000-0000aaaa1111";
   const [second, third] = ["block:10000000-0000-4000-8000-000000000007", "block:10000000-0000-4000-8000-000000000009"];
@@ -932,4 +1022,163 @@ test("restore leaves an unnamed tab unnamed and puts split panes back side by si
     ["move", "-s", sessionId, newBlocks[1], "right", newBlocks[0], "--ratio", "30"],
     ["move", "-s", sessionId, newBlocks[2], "below", newBlocks[1], "--ratio", "40"],
   ]);
+});
+
+test("selected panes only, including when other saved tabs need creation", t => {
+  const s = sandbox(t, [pane, { ...pane, blockId: lost, windowLabel: "Other", resume: ["codex", "resume", previous] }]);
+  for (const flag of ["--block=", "--block", "--blocks=" + blockId, "--block=absent", "--saved-at=stale"]) {
+    assert.equal(s.restore({}, flag, "--apply").code, 1);
+  }
+  assert.deepEqual(s.calls(), []);
+  const result = s.restore({}, "--block=" + blockId, "--saved-at=" + savedAt, "--apply");
+  assert.deepEqual(result.json.items.map(p => p.blockId), [blockId]);
+  assert.deepEqual(s.calls().map(c => c[0]), ["send"]);
+  assert.equal(s.restore({}, "--block=" + lost).json.items[0].action, "run");
+});
+
+test("pins survive history loss and never change the latest save", t => {
+  const s = sandbox(t);
+  const pinned = s.run({}, "pin", "Working set", "--json").json;
+  assert.equal(pinned.file, join(s.state, "pins/Working set.json"));
+  assert.equal(s.run({}, "pin", "Working set").code, 1);
+  assert.equal(s.run({}, "pin", "../bad").code, 1);
+  assert.equal(s.run({}, "unpin", "../latest").code, 1);
+  assert.equal(s.run({}, "checkpoints", "--json").json.length, 1);
+  rmSync(join(s.state, dated)); rmSync(join(s.state, "latest.json"));
+  assert.deepEqual(s.run({}, "checkpoints", "--pinned", "--json").json.map(p => p.name), ["Working set"]);
+  assert.equal(s.restore({}, "--pin=Working set").json.items[0].action, "run");
+  assert.equal(s.run({}, "unpin", "Working set").code, 0);
+  assert.equal(s.restore({}, "--pin=Working set").code, 1);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("the last shell-only save before shutdown does not strand a single verified chat", t => {
+  const s = sandbox(t);
+  const shell = { ...pane, source: "shell", program: "shell", resume: null };
+  const saveShell = (seconds, edits) => {
+    const time = new Date((boot - seconds) * 1000).toISOString();
+    const last = {savedAt: time, panes: [{ ...shell, ...edits }]};
+    s.put("latest.json", last);
+    s.put("checkpoint-final.json", last);
+    return time;
+  };
+  for (const [seconds, edits] of [[121, {}], [10, { blockId: lost }], [10, { cwd: "/elsewhere" }], [10, {windowId:"new"}]]) {
+    const time = saveShell(seconds, edits);
+    assert.equal(s.status().restoreSavedAt, time);
+  }
+  const last = saveShell(20, {});
+  assert.equal(s.status().shutdownFallback, true);
+  assert.equal(s.status().latestSavedAt, last);
+  assert.equal(s.restore().json.savedAt, savedAt);
+  assert.equal(s.run({}, "checkpoints", "--json").json[0].savedAt, last);
+  s.exclude("*");
+  assert.equal(s.run({}, "autorestore").code, 0);
+  assert.deepEqual(s.calls(), []);
+});
+
+test("no fallback across a removed tab or unverified command", t => {
+  for (const item of [{...pane, blockId:lost}, {...pane, program:"vim", source:"relaunch",resume:["vim"]}]) {
+    const s = sandbox(t, [item]);
+    const last = {savedAt:new Date((boot-20)*1000).toISOString(), panes:[{...pane,source:"shell",program:"shell",resume:null}]};
+    s.put("latest.json",last);
+    s.put("checkpoint-final.json",last);
+    assert.equal(s.status().shutdownFallback,false);
+    assert.equal(s.restore().json.items.length, 0);
+  }
+});
+
+test("manual previews flag only commands without a verified conversation for review", t => {
+  const s = sandbox(t, [pane, { ...pane, blockId: lost, source: "rex", program: "kimi", resume: ["kimi", "--continue"] }]);
+  assert.deepEqual(s.restore().json.items.map(item => item.requiresReview), [false, true]);
+  assert.equal(s.status().reviewNeeded, 1);
+});
+
+test("readiness compares live selectors, programs, folders and exclusions without sending input", t => {
+  const s = sandbox(t);
+  const fixture = {program:"pi",exact:["pi","--session",current]};
+  const check = f => s.run(f,"check","--json").json;
+  assert.equal(s.run(fixture, "save").code,0);
+  assert.equal(check(fixture).items[0].state,"blocked");
+  writeFileSync(join(s.home,"pi"),"#!/bin/sh\n",{mode:0o700});
+  assert.equal(check(fixture).ready,1);
+  assert.equal(check({...fixture,exact:["pi","--session",previous]}).items[0].state,"unsaved");
+  assert.equal(check({...fixture,fgCwd:"/missing-"+current}).items[0].state,"blocked");
+  assert.equal(check({...fixture,exact:["pi","--continue"]}).review,1);
+  assert.equal(check({}).items[0].state,"shell");
+  s.exclude("*");
+  assert.equal(check(fixture).excluded,1);
+  assert.equal(check(fixture).items.length,0);
+  assert.deepEqual(s.calls(),[]);
+});
+
+test("history covers dates, pins and multi-term titles without returning launch args", t => {
+  const s = sandbox(t);
+  s.put("checkpoint-2020.json",{ savedAt:"2020-01-01T00:00:00.000Z",panes:[{...pane,title:"Garden plan",resume:[...pane.resume, "private-arg"]}] });
+  s.put("checkpoint-corrupt.json", "{");
+  s.run({}, "pin", "Known good",join(s.state,dated));
+  const hits = q => s.run({}, "search", q, "--json").json;
+  assert.equal(hits("known good").length,1);
+  assert.equal(hits("work codex").length,3);
+  assert.equal(hits("work codex")[0].savedAt,"2020-01-01T00:00:00.000Z");
+  assert.deepEqual(hits("GARDEN tab")[0].blocks,[blockId]);
+  assert.ok(!JSON.stringify(hits(current)).includes("private-arg"));
+  assert.deepEqual(hits("private-arg"),[]);
+  assert.equal(s.run({}, "search","--json").code,1);
+});
+
+test("additional agent selectors round trip, deduplicate and reject prompts, latest and forks", t => {
+  for (const [program,flag,id] of [["opencode","-s","ses_Ab135792468XYZ"],["gemini","-r",current],["cursor-agent","--resume",current],["pi","--session",current]]) {
+    const s = sandbox(t);
+    const fixture = {program,exact:[program,flag,id]};
+    assert.equal(s.run(fixture,"save").code,0);
+    const latest = join(s.state,"latest.json");
+    const saved = s.read("latest.json").panes[0];
+    assert.equal(saved.source,"agent-id");
+    assert.equal(saved.resume[2],id);
+    assert.equal(s.restore(fixture,latest).json.items[0].reason,"open");
+    assert.equal(s.restore({},latest).json.items[0].requiresReview,false);
+    assert.ok(s.restore({},latest).json.items[0].command.includes(id));
+    for (const args of [[flag,"latest"],[flag,id,"private-prompt"],["--fork",flag,id]]) {
+      assert.equal(s.run({program,exact:[program,...args]},"save").code,0);
+      assert.equal(s.read("latest.json").panes[0].source,"agent-unverified");
+      assert.ok(!JSON.stringify(s.read("latest.json")).includes("private-prompt"));
+      assert.equal(s.restore({},latest).json.items[0].action,"skip");
+    }
+  }
+});
+
+test("health reports omit conversation data, reflect failures and distinguish unreachable hosts", t => {
+  const s=sandbox(t);
+  assert.equal(s.run({program:"claude",records:[{chosen:true,command:["claude","--resume",current]}]},"save").code,0);
+  const health=s.read("health.json");
+  assert.equal(health.verified,1);
+  for (const text of [current,"Work",blockId,"claude","/tmp"]) assert.ok(!JSON.stringify(health).includes(text));
+  const fixture={health};
+  const rows=s.run(fixture,"hosts","--json").json;
+  assert.deepEqual(rows.map(r=>r.state),["Current","Current","Unreachable","No report","Stale","No report"]);
+  assert.equal(rows[1].sessions,1);
+  assert.equal(s.run({badAt:1,bad:"{}"},"save").code,1);
+  assert.equal(s.read("health.json").failed,true);
+  assert.deepEqual(s.calls(),[]);
+});
+
+test("a detached Rex filesystem block never prevents a terminal checkpoint or restore", t => {
+  const s = sandbox(t);
+  const fsBlock = { block_id: lost, flavor: "com.superlogical.fs.fs", placement: "detached" };
+  const shell = {block_id: blockId, flavor: "com.superlogical.terminal.shell", window_id: "win"};
+  const fixture = { blocks: [fsBlock, shell] };
+  assert.equal(s.run(fixture, "save").code, 0);
+  assert.deepEqual(s.read("latest.json").panes.map(p => p.blockId), [blockId]);
+  assert.equal(s.restore(fixture).json.items[0].action,"run");
+  const damaged = s.run({blocks:[{...shell, window_id:undefined}]}, "save");
+  assert.equal(damaged.code, 1);
+  assert.match(damaged.error,/block ls/);
+});
+
+test("explicit host selection contacts only exact registered Rex hosts", t => {
+  const s = sandbox(t);
+  const rows = s.run({}, "hosts", "--host=Offline", "--json").json;
+  assert.deepEqual(rows.map(r => r.label),["This Mac","Offline"]);
+  assert.equal(s.run({}, "hosts", "--host=Off", "--json").code,1);
+  assert.equal(s.run({}, "hosts", "--hosts=Offline", "--json").code,1);
 });

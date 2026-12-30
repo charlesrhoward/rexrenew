@@ -20,7 +20,7 @@ childProcess.execFileSync = (exe, argv, opts) => {
     assert.equal(opts?.stdio?.[2], "ignore");
   }
   if (exe === "/usr/sbin/sysctl") return "sec = " + boot;
-  if (exe.endsWith("/rexurrect-argv")) {
+  if (exe.endsWith("/rexrenew-argv")) {
     if (fixture.noHelper) throw new Error("helper unavailable");
     const args = fixture.exact ?? (fixture.argv ?? program).split(" ");
     return args.join("\0") + "\0";
@@ -42,6 +42,7 @@ childProcess.execFileSync = (exe, argv, opts) => {
   const args = argv.slice(1);
   const [command, sub] = args;
   const target = args[args.indexOf("-b") + 1];
+  if (command === "hosts") return JSON.stringify({hosts:["Mini one","Offline","No file","Stale","Invalid"].map(label=>({host:{label}}))});
   if (command === "ls") {
     if (fixture.noSessions) return JSON.stringify({ sessions: createdSessions });
     const current = ++lists > 1 && fixture.renamed ? fixture.renamed : label;
@@ -122,12 +123,24 @@ childProcess.execFileSync = (exe, argv, opts) => {
     if (fixture.exitOne) throw Object.assign(Error("send rejected"), { status: 1 });
     if (fixture.timeout) throw Object.assign(Error("timeout"), { code: "ETIMEDOUT" });
     const file = args.at(-1).match(/printf failed > (.+)\r$/)?.[1];
-    if (!file?.startsWith(process.env.HOME + "/.local/state/rexurrect/launch-")) throw Error("missing receipt");
+    if (!file?.startsWith(process.env.HOME + "/.local/state/rexrenew/launch-")) throw Error("missing receipt");
     if (!fixture.pending) writeFileSync(file, fixture.failure ? "failed" : "ok");
     return "";
   }
   record(args);
   throw Error("unexpected fake Rex call");
+};
+childProcess.execFile = (exe,argv,opts,cb) => {
+  assert.equal(exe,"rex");
+  assert.deepEqual(argv.slice(0,2),["--autostart=false","-S"]);
+  const host = argv[2];
+  if (host==="Offline") return cb(Error("offline"));
+  if (argv[5]==="ls") return cb(null,JSON.stringify({sessions:[{session_id:sessionId}]}));
+  assert.deepEqual(argv.slice(5,-1),["cp","-s",sessionId,":.local/state/rexrenew/health.json"]);
+  if (host==="No file") return cb(Error("missing"));
+  const data=host==="Stale" ? {...fixture.health,checkedAt:"2000-01-01T00:00:00Z"} : fixture.health;
+  writeFileSync(argv.at(-1),host==="Invalid"?"{":JSON.stringify(data));
+  cb(null,"");
 };
 syncBuiltinESMExports();
 Atomics.wait = () => "timed-out";

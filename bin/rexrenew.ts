@@ -1,23 +1,24 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 /**
- * rexurrect: record which agent conversation runs in each Rex pane, and
+ * rexrenew: record which agent conversation runs in each Rex pane, and
  * resume them after a reboot.
  *
- *   rexurrect save                 record every pane (default command)
- *   rexurrect save --force         also accept a save that loses most agent panes at once
- *   rexurrect show [FILE]          print a saved checkpoint
- *   rexurrect restore [FILE]       dry run: print what restore would do
- *   rexurrect restore [FILE] --apply   type the resume commands into the panes
- *   rexurrect status               last save, boot time, and the checkpoint restore would use
- *   rexurrect autorestore          at login after a reboot: wait for Rex, then restore --apply once
- *   Add --json to restore or status for machine-readable output (used by Rexurrect.app).
+ *   rexrenew save                 record every pane (default command)
+ *   rexrenew save --force         also accept a save that loses most agent panes at once
+ *   rexrenew show [FILE]          print a saved checkpoint
+ *   rexrenew checkpoints          list readable checkpoints, newest first
+ *   rexrenew restore [FILE]       dry run: print what restore would do
+ *   rexrenew restore [FILE] --apply   type the resume commands into the panes
+ *   rexrenew status               last save, boot time, and the checkpoint restore would use
+ *   rexrenew autorestore          at login after a reboot: wait for Rex, then restore --apply once
+ *   Add --json to restore or status for machine-readable output (used by Rexrenew.app).
  *
  * Panes to leave alone (for example agents another tool restarts) go in
- * ~/.config/rexurrect/exclude, one per line: a session label glob such as
+ * ~/.config/rexrenew/exclude, one per line: a session label glob such as
  * "rs-*", or the last 8+ hex characters of a block id. "#" starts a comment.
  * Excluded panes are never saved and never typed into.
  *
- * Checkpoints live in ~/.local/state/rexurrect/ (latest.json is the newest).
+ * Checkpoints live in ~/.local/state/rexrenew/ (latest.json is the newest).
  * A save that matches the newest checkpoint writes nothing. Checkpoints older
  * than 14 days are pruned, keeping at least the newest 50.
  *
@@ -33,7 +34,7 @@
  * can't replace the layout you want back. With no reboot since, it uses latest.
  *
  * Where each resume command comes from:
- *   rex          Rex's own resume record (Claude, Kimi). Rex may relaunch these
+ *   rex          Rex's own resume record (Claude, Kimi: `kimi -r session_<id>`). Rex may relaunch these
  *                itself after a restart; restore skips a pane already running it.
  *   claude-file  No Rex record (Claude started before Rex's hook was installed): the
  *                conversation id from Claude's own ~/.claude/sessions/<pid>.json.
@@ -43,14 +44,14 @@
  *   continue     Antigravity without a readable log: continues its most recent conversation.
  *   relaunch     Unknown program: runs the same command line again.
  */
-import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir, uptime } from "node:os";
+import { execFile, execFileSync } from "node:child_process";
+import { accessSync, constants, mkdtempSync, chmodSync, linkSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir, uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
-type ResumeSource = "rex" | "claude-file" | "claude-unverified" | "codex-title" | "codex-guess" | "agy-log" | "continue" | "relaunch" | "shell";
+type ResumeSource = "agent-id" | "agent-unverified" | "rex" | "claude-file" | "claude-unverified" | "codex-title" | "codex-guess" | "agy-log" | "continue" | "relaunch" | "shell";
 
 interface PaneRecord {
   sessionId: string;
@@ -91,8 +92,9 @@ interface RexResumeRecord {
   cwd?: string;
 }
 
-const STATE_DIR = join(homedir(), ".local/state/rexurrect");
-const EXCLUDE_FILE = join(homedir(), ".config/rexurrect/exclude");
+const STATE_DIR = join(homedir(), ".local/state/rexrenew");
+const PINS = join(STATE_DIR, "pins");
+const EXCLUDE_FILE = join(homedir(), ".config/rexrenew/exclude");
 const AUTORESTORE_MARKER = join(STATE_DIR, "autorestored-boot.txt");
 const AUTORESTORE_WITHIN_MS = 30 * 60 * 1000;
 const REX_WAIT_ATTEMPTS = 120;
@@ -120,6 +122,7 @@ const KEEP_AT_LEAST = 50;
  * restore check this counter so an unanswered call never becomes an empty answer.
  */
 let rexFailures = 0;
+let failedRead = "";
 let deliveryUncertain = false;
 
 const rex = (...args: string[]): string => {
@@ -150,7 +153,9 @@ const validReply = (args: string[], data: unknown): boolean => {
   if (args[0] === "ls") return Array.isArray(data.sessions) &&
     data.sessions.every((s) => object(s) && nonempty(s.session_id) && typeof s.label === "string");
   if (args[0] === "block" && args[1] === "ls") return Array.isArray(data.blocks) &&
-    data.blocks.every((b) => object(b) && nonempty(b.block_id) && nonempty(b.flavor) && nonempty(b.window_id));
+    // Rex file-transfer blocks can exist outside any window. Only a terminal needs a tab.
+    data.blocks.every((b) => object(b) && nonempty(b.block_id) && nonempty(b.flavor) &&
+      (!b.flavor.endsWith("terminal.shell") || nonempty(b.window_id)));
   if (args[0] === "window" && args[1] === "ls") return Array.isArray(data.windows) &&
     data.windows.every((w) => object(w) && nonempty(w.window_id) && (w.label == null || typeof w.label === "string") &&
       Array.isArray(w.layers) && w.layers.every((l) => object(l) && Array.isArray(l.blocks) &&
@@ -182,6 +187,9 @@ const rexJson = <T>(...args: string[]): T | undefined => {
     // Empty or truncated stdout.
   }
   if (rexFailures === before) rexFailures++;
+  const method = args[1] === "call" ? args.at(-2) : args.slice(0, 2).join(" ");
+  const suffix = args.includes("-b") ? " in pane …" + args[args.indexOf("-b") + 1].slice(-8) : "";
+  if (!failedRead) failedRead = sanitizeForTerminal(String(method) + suffix);
   return undefined;
 };
 
@@ -192,7 +200,7 @@ const callBlock = <T>(sessionId: string, blockId: string, method: string): T | u
 const exactArgv = ({ pid, argv0 }: NonNullable<RexProcess["foreground"]>): string[] | undefined => {
   if (!argv0) return undefined;
   try {
-    const raw = execFileSync(join(dirname(process.argv[1]), "rexurrect-argv"), [String(pid), argv0], {
+    const raw = execFileSync(join(dirname(process.argv[1]), "rexrenew-argv"), [String(pid), argv0], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000,
     });
     if (raw.endsWith("\0") && raw.length > 1) return raw.slice(0, -1).split("\0");
@@ -462,6 +470,40 @@ const programName = (foreground: RexProcess["foreground"]): string => {
   return processArgv(foreground.pid)[0]?.split("/").pop() || foreground.name;
 };
 
+// Only exact resume selectors from argv or a chosen Rex record are usable.
+// The launch command may also contain an initial prompt, API options or a fork.
+const agentFlags = {
+  opencode: ["--session", "-s"],
+  pi: ["--session"],
+  "cursor-agent": ["--resume"],
+  gemini: ["--resume", "-r"],
+};
+const openCodeId = /^ses_[a-zA-Z0-9]{12,96}$/;
+const agentName = (program: string, args: string[]) => {
+  const name = basename(args[0] ?? "");
+  if (Object.hasOwn(agentFlags, program)) return program;
+  if (Object.hasOwn(agentFlags, name)) return name;
+  if (["node", "bun"].includes(name)) {
+    const script = args[1] ?? "";
+    if (Object.hasOwn(agentFlags, basename(script))) return basename(script);
+    if (script.includes("/pi-coding-agent/")) return "pi";
+    if (script.includes("/gemini-cli/")) return "gemini";
+  }
+  return undefined;
+};
+const explicitAgent = (program: string, args: string[]) => {
+  const name = agentName(program, args);
+  if (!name) return;
+  const flags = agentFlags[name as keyof typeof agentFlags];
+  const argv = args.slice(["node", "bun"].includes(basename(args[0] ?? "")) ? 2 : 1);
+  // Only accept unambiguous resume invocations. Never guess which session is latest.
+  let id: string | undefined;
+  if (argv.length === 2 && flags.includes(argv[0])) id = argv[1];
+  if (argv.length === 1 && flags.some(f => argv[0].startsWith(f + "="))) id = argv[0].split("=").slice(1).join("=");
+  if (!id || !(name === "opencode" ? openCodeId : CONVERSATION_ID).test(id)) return { name };
+  return { name, id, command: [name, flags[0], id] };
+};
+
 /** Work out the resume command for one pane. */
 const describePane = (
   base: Omit<PaneRecord, "cwd" | "program" | "title" | "resume" | "source">,
@@ -482,6 +524,14 @@ const describePane = (
 
   const records = callBlock<{ records?: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records ?? [];
   const chosen = records.find((record) => record.chosen);
+  const explicit = chosen?.command ?? (Object.hasOwn(agentFlags, program) || ["node", "bun"].includes(program) ? exactArgv(foreground) : undefined);
+  const agent = explicitAgent(program, explicit ?? []);
+  if (agent) {
+    const flag = agentFlags[agent.name as keyof typeof agentFlags][0];
+    return { ...pane, program: agent.name, cwd: chosen?.cwd ?? cwd,
+      resume: agent.command ?? [agent.name, flag], source: agent.id ? "agent-id" : "agent-unverified",
+      note: agent.id ? "Exact session selector" : "No unambiguous session ID. Reopen the session by ID and save again." };
+  }
   if (chosen) {
     const resumeCwd = chosen.cwd ?? cwd;
     if (chosen.command[0].split("/").pop() !== "claude") return { ...pane, cwd: resumeCwd, resume: chosen.command, source: "rex" };
@@ -533,7 +583,7 @@ const BLOCK_SUFFIX = /^[0-9a-f-]{8,}$/;
 const globToRegExp = (glob: string): RegExp =>
   new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`);
 
-/** Read ~/.config/rexurrect/exclude. Missing file means nothing is excluded. */
+/** Read ~/.config/rexrenew/exclude. Missing file means nothing is excluded. */
 const loadExcludeRules = (): ExcludeRules => {
   const rules: ExcludeRules = { sessionPatterns: [], blockSuffixes: [] };
   if (!existsSync(EXCLUDE_FILE)) return rules;
@@ -672,10 +722,57 @@ const clearSaveHeld = (): void => {
 /** What a person calls the tab: its label, or for an unnamed tab the title its program set. */
 const DEFAULT_WINDOW_LABEL = /^Window [0-9a-f]{8}$/;
 const hasDefaultWindowLabel = (pane: Pick<PaneRecord, "windowId" | "windowLabel">): boolean =>
-  DEFAULT_WINDOW_LABEL.test(pane.windowLabel) && pane.windowId.endsWith(pane.windowLabel.slice("Window ".length));
+  DEFAULT_WINDOW_LABEL.test(pane.windowLabel) && nonempty(pane.windowId) && pane.windowId.endsWith(pane.windowLabel.slice("Window ".length));
 const tabName = (pane: PaneRecord): string => {
   if (!hasDefaultWindowLabel(pane)) return pane.windowLabel;
   return pane.title?.replace(SPINNER_PREFIX, "").trim() || pane.windowLabel;
+};
+
+const inspectLive = () => {
+  rexFailures = 0;
+  failedRead = "";
+  const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
+  if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
+
+  const codexDb = openCodexDb();
+  const excludeRules = loadExcludeRules();
+  const panes: PaneRecord[] = [];
+  const layouts: Record<string, LayoutNode> = {};
+  // Every block Rex listed, whatever it is: a pane is only "gone" when Rex no longer lists it.
+  let excluded = 0;
+  const listed = new Set<string>();
+  try {
+    for (const session of sessions) {
+      const windows = rexJson<{ windows: { window_id: string; label?: string; layers?: { kind?: string; layout?: unknown }[] }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
+      const windowLabels = new Map(windows.map((window) => [window.window_id, window.label ?? ""]));
+      for (const window of windows) {
+        for (const layer of window.layers ?? []) {
+          const tree = layer.kind === "tiled" ? layoutNode(layer.layout) : undefined;
+          if (tree && !("block" in tree)) layouts[window.window_id] = tree;
+        }
+      }
+      const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
+      for (const block of blocks) {
+        listed.add(block.block_id);
+        if (!block.flavor.endsWith("terminal.shell")) continue;
+        if (isExcluded(excludeRules, session.label, block.block_id)) { excluded++; continue; }
+        const pane = describePane({
+          sessionId: session.session_id,
+          sessionLabel: session.label,
+          windowId: block.window_id,
+          windowLabel: windowLabels.get(block.window_id) ?? "",
+          blockId: block.block_id,
+        }, codexDb);
+        if (pane) panes.push(pane);
+      }
+    }
+  } finally {
+    codexDb?.close();
+  }
+  if (rexFailures > 0) {
+    throw new Error(`Rex did not answer ${rexFailures} call(s) (${failedRead}). Nothing saved, the last checkpoint stands.`);
+  }
+  return { panes, layouts, listed, excludeRules, excluded };
 };
 
 const save = (force = false): void => {
@@ -684,47 +781,7 @@ const save = (force = false): void => {
   try {
     const capturedMs = Date.now();
     const capturedAt = new Date(capturedMs).toISOString();
-    rexFailures = 0;
-    const sessions = rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
-    if (!sessions) throw new Error("Could not list Rex sessions. Is the Rex server running?");
-
-    const codexDb = openCodexDb();
-    const excludeRules = loadExcludeRules();
-    const panes: PaneRecord[] = [];
-    const layouts: Record<string, LayoutNode> = {};
-    // Every block Rex listed, whatever it is: a pane is only "gone" when Rex no longer lists it.
-    const listed = new Set<string>();
-    try {
-      for (const session of sessions) {
-        const windows = rexJson<{ windows: { window_id: string; label?: string; layers?: { kind?: string; layout?: unknown }[] }[] }>("window", "ls", "-s", session.session_id, "--json")?.windows ?? [];
-        const windowLabels = new Map(windows.map((window) => [window.window_id, window.label ?? ""]));
-        for (const window of windows) {
-          for (const layer of window.layers ?? []) {
-            const tree = layer.kind === "tiled" ? layoutNode(layer.layout) : undefined;
-            if (tree && !("block" in tree)) layouts[window.window_id] = tree;
-          }
-        }
-        const blocks = rexJson<{ blocks: { block_id: string; flavor: string; window_id: string }[] }>("block", "ls", "-s", session.session_id, "--json")?.blocks ?? [];
-        for (const block of blocks) {
-          listed.add(block.block_id);
-          if (!block.flavor.endsWith("terminal.shell")) continue;
-          if (isExcluded(excludeRules, session.label, block.block_id)) continue;
-          const pane = describePane({
-            sessionId: session.session_id,
-            sessionLabel: session.label,
-            windowId: block.window_id,
-            windowLabel: windowLabels.get(block.window_id) ?? "",
-            blockId: block.block_id,
-          }, codexDb);
-          if (pane) panes.push(pane);
-        }
-      }
-    } finally {
-      codexDb?.close();
-    }
-    if (rexFailures > 0) {
-      throw new Error(`Rex did not answer ${rexFailures} call(s); nothing saved, the last checkpoint stands.`);
-    }
+    const { panes, layouts, listed, excludeRules } = inspectLive();
 
     mkdirSync(STATE_DIR, { recursive: true });
     const mirror = tryCheckpoint(LATEST);
@@ -789,7 +846,7 @@ const save = (force = false): void => {
         const since = loadSaveHeld()?.since ?? capturedAt;
         if (restarted && capturedMs - Date.parse(since) < SAVE_HOLD_MS) {
           const message = `Held: ${lost.length} of ${agents.length} agent panes in the last save are gone since Rex restarted (${lost.map((pane) => sanitizeForTerminal(tabName(pane))).join(", ")}). ` +
-            `The save from ${baseline.savedAt} stands so they can be restored; this is accepted after ${SAVE_HOLD_MS / 60_000} minutes, or now with "rexurrect save --force".`;
+            `The save from ${baseline.savedAt} stands so they can be restored; this is accepted after ${SAVE_HOLD_MS / 60_000} minutes, or now with "rexrenew save --force".`;
           writeFileAtomic(SAVE_HELD, JSON.stringify({ boot: bootSeconds(), since, seen: capturedAt, message } satisfies SaveHeld));
           throw new Error(message);
         }
@@ -835,7 +892,8 @@ const save = (force = false): void => {
 /** Compare what restore would do, ignoring pane titles (Codex animates its spinner in them). */
 const sameLayout = (before: PaneRecord[], after: PaneRecord[]): boolean => {
   const key = (panes: PaneRecord[]): string =>
-    JSON.stringify(panes.map(({ blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty }) => [blockId, sessionLabel, windowLabel, cwd, program, resume, source, tty ?? null]));
+    JSON.stringify(panes.map(({ blockId, sessionId, sessionLabel, windowId, windowLabel, cwd, program, resume, source, tty }) =>
+      [blockId, sessionId, sessionLabel, windowId, windowLabel, cwd, program, resume, source, tty ?? null]));
   return key(before) === key(after);
 };
 
@@ -988,9 +1046,9 @@ const isSameProcess = (pid: number, started: string | undefined): boolean => {
     const now = processStart(pid);
     return now === undefined || now === sameWhitespace(started);
   }
-  // Lock from an older version without a start time: accept only a running rexurrect.
+  // Lock from an older version without a start time: accept only a running rexrenew.
   try {
-    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).includes("rexurrect");
+    return execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).includes("rexrenew");
   } catch {
     return true;
   }
@@ -1053,7 +1111,7 @@ const breakStaleLock = (lockPath: string, unreadableGraceMs = RESTORE_LOCK_UNREA
     return;
   }
   if (!stat.isDirectory()) {
-    // Legacy regular-file lock from an older rexurrect version. unlinkSync fails with
+    // Legacy regular-file lock from an older rexrenew version. unlinkSync fails with
     // EPERM/EISDIR on a directory, so it can never remove a newly acquired directory lock.
     if (stat.isFile() && !lockFileIsLive(lockPath, unreadableGraceMs)) {
       try {
@@ -1221,7 +1279,7 @@ const saveRestoreRecord = (record: RestoreRecord): void => writeFileAtomic(RESTO
 const recordKey = (checkpoint: Checkpoint, pane: PaneRecord): string => `${checkpoint.savedAt}#${pane.blockId}`;
 
 const loadCheckpoint = (file = LATEST): Checkpoint => {
-  if (!existsSync(file)) throw new Error(`No checkpoint at ${file}. Run "rexurrect save" first.`);
+  if (!existsSync(file)) throw new Error(`No checkpoint at ${file}. Run "rexrenew save" first.`);
   const data: unknown = JSON.parse(readFileSync(file, "utf8"));
   if (!object(data) || !nonempty(data.savedAt) || !Number.isFinite(Date.parse(data.savedAt)) ||
       !Array.isArray(data.panes) || !data.panes.length || !data.panes.every((p) =>
@@ -1287,13 +1345,83 @@ const selectCheckpoints = () => {
     }
   }
   if (!latest && (files.length || existsSync(LATEST))) throw new Error("No readable checkpoint. Save a new checkpoint first.");
-  return { latest, restoreFile: restoreFile ?? latestFile };
+  const before = restoreFile ? tryCheckpoint(restoreFile) : undefined;
+  // A late save during logout may see only shells in the very same Rex blocks.
+  // Consider just the preceding snapshot. Never search back through intentional closes.
+  if (before && boot - Date.parse(before.savedAt) <= 120_000 &&
+      before.panes.every(p => p.source === "shell")) {
+    const blocks = new Map(before.panes.map(p => [p.blockId, p]));
+    for (const file of files) {
+      const previous = tryCheckpoint(file);
+      if (!previous || Date.parse(previous.savedAt) >= Date.parse(before.savedAt)) continue;
+      const agents = previous.panes.filter(p => p.resume);
+      if (agents.length && agents.every(p => {
+        const shell = blocks.get(p.blockId);
+        return shell && shell.sessionId === p.sessionId && shell.windowId === p.windowId &&
+          shell.cwd === p.cwd && verifiedChat(p);
+      })) return { latest, restoreFile: file, shutdownFallback: true };
+      break;
+    }
+  }
+  return { latest, restoreFile: restoreFile ?? latestFile, shutdownFallback: false };
 };
 
 const defaultRestoreFile = (): string => {
   const { latest, restoreFile } = selectCheckpoints();
   // Pin the preview to a dated file even when only latest.json survived.
   return latest && restoreFile === LATEST ? ensureDatedCopy(latest) : restoreFile;
+};
+
+/** Manual picker only. Return dated files so a later autosave can't change a preview. */
+const pinFile = (name: string): string => {
+  if (!/^[a-z0-9][a-z0-9 _.-]{0,47}$/i.test(name) || name.trim() !== name)
+    throw new Error("Use 1–48 letters, numbers, spaces, dots, underscores or dashes. Start with a letter or number.");
+  return join(PINS, name + ".json");
+};
+
+const pin = (name: string, file?: string) => {
+  const destination = pinFile(name);
+  const saved = file ? loadCheckpoint(file) : selectCheckpoints().latest;
+  if (!saved) throw new Error("Save a checkpoint before pinning it.");
+  mkdirSync(PINS, { recursive: true, mode: 0o700 });
+  const temp = join(PINS, "." + randomUUID() + ".tmp");
+  writeFileSync(temp, JSON.stringify(saved, null, 2), { flag: "wx", mode: 0o600 });
+  try {
+    // A completed, exclusive link makes a duplicate name fail without replacing it.
+    linkSync(temp, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("Name already pinned. Choose a different name.");
+    throw error;
+  } finally { unlinkSync(temp); }
+  return { file: destination, name, savedAt: saved.savedAt };
+};
+
+const pinnedHistory = (boot = bootTime().getTime()) => (existsSync(PINS) ? readdirSync(PINS) : []).sort().flatMap(entry => {
+  if (!entry.endsWith(".json")) return [];
+  const file = join(PINS, entry);
+  const saved = tryCheckpoint(file);
+  return saved ? [{ file, name: entry.slice(0,-5), savedAt: saved.savedAt, panes: saved.panes.length,
+    beforeBoot: Date.parse(saved.savedAt) < boot }] : [];
+});
+
+const checkpointHistory = () => {
+  const boot = bootTime().getTime();
+  const entries = new Map<number, { file: string; savedAt: string; panes: number; beforeBoot: boolean }>();
+  const add = (file: string, saved: Checkpoint) => {
+    const time = Date.parse(saved.savedAt);
+    if (!entries.has(time)) {
+      entries.set(time, { file, savedAt: saved.savedAt, panes: saved.panes.length, beforeBoot: time < boot });
+    }
+  };
+  const files = listCheckpoints();
+  for (const file of files) {
+    const saved = tryCheckpoint(file);
+    if (saved) add(file, saved);
+  }
+  const mirror = tryCheckpoint(LATEST);
+  if (mirror && !entries.has(Date.parse(mirror.savedAt))) add(ensureDatedCopy(mirror), mirror);
+  if (!entries.size && (files.length || existsSync(LATEST))) throw new Error("No readable checkpoint. Save a new checkpoint first.");
+  return [...entries.values()].sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
 };
 
 const truncate = (text: string, width: number): string => (text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width));
@@ -1340,16 +1468,24 @@ const createdTab = (raw: string, newSession: boolean) => {
 
 /** The conversation a resume command opens: `claude --resume <id>` or `codex resume <id>`. */
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Kimi names its sessions `session_<uuid>` and takes that whole name after -r, -S or --session. */
+const KIMI_SESSION_ID = /^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isKimi = (command: string[]): boolean => basename(command[0] ?? "") === "kimi";
 
 /**
  * The conversation a command line opens: `claude --resume <id>`, `--resume=<id>`, `-r <id>`,
- * `codex resume [flags] <id>`. Only a real conversation id (a UUID) counts.
+ * `codex resume [flags] <id>`, `kimi -r session_<id>`. Only a real conversation id counts:
+ * a UUID, or for Kimi its session name.
  */
 const conversationId = (command: string[]): string | undefined => {
+  const agent = explicitAgent("", command);
+  if (agent) return agent.name === "opencode" ? agent.id : agent.id?.toLowerCase();
+  const kimi = isKimi(command);
+  const isId = (value: string): boolean => CONVERSATION_ID.test(value) || (kimi && KIMI_SESSION_ID.test(value));
   for (let index = 0; index < command.length; index++) {
     const arg = command[index];
     const inline = arg.match(/^(?:--(?:resume|session-id|session|conversation)|-[rS])=(.+)$/)?.[1];
-    if (inline && CONVERSATION_ID.test(inline)) return inline.toLowerCase();
+    if (inline && isId(inline)) return inline.toLowerCase();
     if (!["--resume", "-r", "resume", "--session-id", "--session", "-S", "--conversation"].includes(arg)) continue;
     // The id is the next argument that isn't a flag; flags may come first (codex resume --x <id>).
     for (let j = index + 1; j < command.length; j++) {
@@ -1359,7 +1495,7 @@ const conversationId = (command: string[]): string | undefined => {
         j++;
         continue;
       }
-      if (CONVERSATION_ID.test(next)) return next.toLowerCase();
+      if (isId(next)) return next.toLowerCase();
       if (!next.startsWith("-")) break;
     }
   }
@@ -1390,6 +1526,19 @@ const openConversation = (foreground: NonNullable<RexProcess["foreground"]>, pro
   if (isAntigravity(program, foreground)) {
     const active = antigravityConversation(foreground.pid);
     if (active) return active;
+  }
+  if (program === "kimi") {
+    // Kimi started without a session, or switched to another one since, shows no id or the
+    // old one in ps. Rex's selected resume record names the session it has open now.
+    const chosen = callBlock<{ records: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")
+      ?.records.find(record => record.chosen);
+    const id = chosen && isKimi(chosen.command) ? conversationId(chosen.command) : undefined;
+    if (id) return id;
+  }
+  if (Object.hasOwn(agentFlags, program) || ["node", "bun"].includes(program)) {
+    const chosen = callBlock<{ records: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records.find(r => r.chosen);
+    const selected = explicitAgent(program, chosen?.command ?? exactArgv(foreground) ?? []);
+    if (selected) return selected.command ? conversationId(selected.command) : undefined;
   }
   return conversationId(exactArgv(foreground) ?? processArgv(foreground.pid));
 };
@@ -1447,7 +1596,7 @@ const runningConversations = (sessionIds: string[]): OpenConversations | undefin
 type Target = { sessionId: string; blockId: string; created: string } | { skip: string; reason?: PlanItem["reason"] };
 
 const NO_ANSWER = "Rex did not answer; not resumed (try Resume again)";
-const EXCLUDED = "excluded in ~/.config/rexurrect/exclude";
+const EXCLUDED = "excluded in ~/.config/rexrenew/exclude";
 
 const IDLE = Symbol("verified shell");
 const EXITED = Symbol("exited terminal");
@@ -1492,7 +1641,7 @@ const idleTabWithLabel = (sessionId: string, label: string, taken: Set<string>):
  * Where a pane's resume command should go now: its old block, an idle tab with its label, or a
  * new tab or session. Any Rex call that fails means "skip", never "the tab is gone" or "idle".
  */
-const CLOSED_SINCE_BOOT = "closed since the reboot; not reopened (rexurrect restore --apply --reopen-closed brings it back)";
+const CLOSED_SINCE_BOOT = "closed since the reboot; not reopened (rexrenew restore --apply --reopen-closed brings it back)";
 
 const resolveTarget = (
   pane: PaneRecord,
@@ -1518,7 +1667,9 @@ const resolveTarget = (
       const running = foregroundOf(sessionId, pane.blockId);
       if (running === undefined || running === "login") return { skip: NO_ANSWER, reason: "failed" };
       if (running === IDLE) return { sessionId, blockId: pane.blockId, created: "" };
-      if (running !== EXITED) return { skip: running === pane.program ? `already running ${pane.program}` : `busy running ${running}` };
+      if (running !== EXITED) return running === pane.program
+        ? { skip: `already running ${pane.program}`, reason: "running" }
+        : { skip: `busy running ${running}`, reason: "busy" };
       // A completed --keep-open target cannot take input. Treat it as missing.
     }
     if (!mayCreate) return { skip: CLOSED_SINCE_BOOT, reason: "closed" };
@@ -1574,16 +1725,19 @@ const resolveTarget = (
 };
 
 interface PlanItem {
+  sessionId: string;
+  windowId?: string;
   blockId: string;
   sessionLabel: string;
   windowLabel: string;
   program: string;
   source: ResumeSource;
+  requiresReview: boolean;
   command: string;
   action: "run" | "skip";
   detail: string;
   /** "closed": skipped because the user closed its tab since the reboot. */
-  reason?: "closed" | "failed";
+  reason?: "closed" | "failed" | "open" | "running" | "busy" | "resumed";
   note?: string;
 }
 
@@ -1692,11 +1846,22 @@ const openSinceBoot = (record: RestoreRecord, checkpoint: Checkpoint, file: stri
  * resumed, so a second restore never opens a duplicate tab. With apply it holds the restore
  * lock; `onlyOnce` (the login restore) also gives up if this boot was restored meanwhile.
  */
+interface RestoreOptions {
+  reopenClosed?: boolean;
+  includeShells?: boolean;
+  blocks?: Set<string>;
+  expectedTime?: string;
+  automatic?: boolean;
+}
+
+const verifiedChat = (p: PaneRecord): boolean =>
+  ["rex", "claude-file", "codex-title", "agy-log", "agent-id"].includes(p.source) && !!p.resume && !!conversationId(p.resume);
+
 const restore = (
   file: string,
   apply: boolean,
   onlyOnce = false,
-  reopenClosed = false,
+  options: RestoreOptions = {},
   lockOptions?: AcquireLockOptions,
   onAcquired?: () => void,
 ): RestoreResult | undefined => {
@@ -1707,7 +1872,7 @@ const restore = (
   try {
     if (onlyOnce && restoredThisBoot()) return undefined;
     onAcquired?.();
-    return restoreUnlocked(file, apply, reopenClosed);
+    return restoreUnlocked(file, apply, options);
   } finally {
     release();
   }
@@ -1765,8 +1930,17 @@ const launchStatus = (entry: RestoreRecord["panes"][string], pane: PaneRecord, w
 const UNCONFIRMED = "Launch unconfirmed. Check the tab. If nothing started, close that tab and refresh to retry.";
 const SHELL_FAILED = "The shell reported a failed launch. Check the directory and command, then retry.";
 
-const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): RestoreResult => {
+const restoreUnlocked = (file: string, apply: boolean, options: RestoreOptions): RestoreResult => {
+  const { reopenClosed, blocks, expectedTime, automatic } = options;
+  const includeShells = !apply && !!options.includeShells;
   const checkpoint = loadCheckpoint(file);
+  if (expectedTime !== undefined && expectedTime !== checkpoint.savedAt)
+    throw new Error("Checkpoint changed. Refresh the preview before resuming.");
+  if (blocks) {
+    const known = new Set(checkpoint.panes.map(p => p.blockId));
+    if (!blocks.size || known.size !== checkpoint.panes.length || [...blocks].some(id => !known.has(id)))
+      throw new Error("Invalid pane selection. Refresh the preview before resuming.");
+  }
   const listSessions = () => rexJson<{ sessions: { session_id: string; label: string }[] }>("ls", "--json")?.sessions;
   // Without a full answer we can't tell what is already open, so don't guess: retry (listing the
   // sessions again, in case one closed meanwhile), then stop.
@@ -1815,7 +1989,22 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
   const newTabs = new Map<string, { sessionId: string; blockId: string }>();
 
   for (const pane of checkpoint.panes) {
-    if (!pane.resume) continue;
+    // Keep all saved blocks reserved above, including unchecked siblings.
+    if (blocks && !blocks.has(pane.blockId)) continue;
+    const identity = {
+      sessionId: pane.sessionId, sessionLabel: pane.sessionLabel,
+      windowId: nonempty(pane.windowId) ? pane.windowId : undefined, windowLabel: tabName(pane),
+      blockId: pane.blockId, program: pane.program, source: pane.source,
+      requiresReview: !!pane.resume && !verifiedChat(pane),
+    };
+    if (!pane.resume) {
+      if (includeShells) items.push({ ...identity, command: "", action: "skip", detail: "No program to resume" });
+      continue;
+    }
+    if (pane.source === "agent-unverified" || (agentName(pane.program, pane.resume) && !explicitAgent(pane.program, pane.resume)?.id)) {
+      items.push({ ...identity, action: "skip", reason: "failed", command: pane.program, detail: "Choose the original session by ID, then save again." });
+      continue;
+    }
     const manualClaude = pane.source === "claude-unverified" ||
       (pane.source === "relaunch" && (pane.program === "claude" || pane.resume[0].split("/").pop() === "claude"));
     const unresolved = manualClaude || pane.source === "codex-guess";
@@ -1827,13 +2016,13 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
         : unsafeChars
           ? `cd ${JSON.stringify(pane.cwd)} && ${pane.resume.map((arg) => JSON.stringify(arg)).join(" ")}`
           : `cd ${shellQuote(pane.cwd)} && ${pane.resume.map(shellQuote).join(" ")}`;
-    const base = { blockId: pane.blockId, sessionLabel: pane.sessionLabel, windowLabel: tabName(pane), program: pane.program, source: pane.source, command, note: pane.note };
+    const base = { ...identity, command, note: pane.note };
     if (isExcluded(excludeRules, pane.sessionLabel, pane.blockId)) {
       items.push({ ...base, action: "skip", detail: EXCLUDED });
       continue;
     }
     if (pane.blockId === ownBlock) {
-      items.push({ ...base, action: "skip", detail: "this pane is running rexurrect; run the command yourself" });
+      items.push({ ...base, action: "skip", detail: "this pane is running rexrenew; run the command yourself" });
       continue;
     }
     // A half-hung Rex can leave a tab out of its listing while the agent in it keeps running.
@@ -1849,6 +2038,10 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
     }
     if (unsafeChars) {
       items.push({ ...base, action: "skip", reason: "failed", detail: "Command or working directory contains control characters; run it manually." });
+      continue;
+    }
+    if (automatic && identity.requiresReview) {
+      items.push({ ...base, action: "skip", detail: "Review this command manually. No verified conversation ID." });
       continue;
     }
     const id = conversationId(pane.resume);
@@ -1886,7 +2079,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
           }
         }
       }
-      items.push({ ...base, action: "skip", detail: "conversation already open in a tab" });
+      items.push({ ...base, action: "skip", reason: "open", detail: "conversation already open in a tab" });
       continue;
     }
     if (pane.program === "codex" && ((id && openConversations.uncertainCodexIds.has(id)) ||
@@ -1936,7 +2129,7 @@ const restoreUnlocked = (file: string, apply: boolean, reopenClosed: boolean): R
           delete earlier.pending;
           saveRestoreRecord(record);
         }
-        items.push({ ...base, action: "skip", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
+        items.push({ ...base, action: "skip", reason: "resumed", detail: `already resumed at ${earlier.at.slice(11, 16)} UTC` });
         continue;
       }
     }
@@ -2113,20 +2306,23 @@ const installRecord = (): InstallRecord | null | "unreadable" => {
 
 const printVersion = (): void => {
   const installed = installRecord();
-  if (installed === "unreadable") return console.log(`rexurrect (install record unreadable: ${join(STATE_DIR, "install.json")}; rexurrect update rewrites it)`);
-  if (!installed?.commit) return console.log("rexurrect (version unknown: installed before install.sh kept a record; run rexurrect update)");
+  if (installed === "unreadable") return console.log(`rexrenew (install record unreadable: ${join(STATE_DIR, "install.json")}; rexrenew update rewrites it)`);
+  if (!installed?.commit) return console.log("rexrenew (version unknown: installed before install.sh kept a record; run rexrenew update)");
   const mode = installed.mode === "app" ? "app + CLI" : "CLI";
-  console.log(`rexurrect ${installed.commit} (${installed.date ?? "?"}), ${mode}, from ${installed.source ?? "?"}`);
+  console.log(`rexrenew ${installed.commit} (${installed.date ?? "?"}), ${mode}, from ${installed.source ?? "?"}`);
 };
 
 /** Last save, boot time, and which checkpoint restore would use. */
 const status = () => {
-  const { latest, restoreFile } = selectCheckpoints();
+  const { latest, restoreFile, shutdownFallback } = selectCheckpoints();
   const restoreFrom = existsSync(restoreFile) ? loadCheckpoint(restoreFile) : undefined;
   return {
     installed: installRecord(),
     latestSavedAt: latest?.savedAt ?? null,
     latestPanes: latest?.panes.length ?? 0,
+    verifiedChats: latest?.panes.filter(verifiedChat).length ?? 0,
+    reviewNeeded: latest?.panes.filter(p => p.resume && !verifiedChat(p)).length ?? 0,
+    shutdownFallback,
     bootTime: bootTime().toISOString(),
     restoreFile: restoreFrom ? restoreFile : null,
     restoreSavedAt: restoreFrom?.savedAt ?? null,
@@ -2168,7 +2364,9 @@ const autorestore = (): void => {
 
 const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string => {
   if (restoredThisBoot()) return (log("Already restored after this boot."), "already restored");
-  const file = defaultRestoreFile();
+  const recovery = selectCheckpoints();
+  if (recovery.shutdownFallback) log("Final save showed only shells just before reboot. Using the previous verified conversations in matching panes.");
+  const file = recovery.restoreFile === LATEST && recovery.latest ? ensureDatedCopy(recovery.latest) : recovery.restoreFile;
   if (!existsSync(file) || Date.parse(loadCheckpoint(file).savedAt) >= boot.getTime()) {
     return (log("No checkpoint from before this boot; nothing to restore."), "nothing to restore");
   }
@@ -2189,7 +2387,7 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
   }
   if (!answered) {
     process.exitCode = 1;
-    log("Rex's server never answered; nothing restored. Use Resume in the Rexurrect menu.");
+    log("Rex's server never answered; nothing restored. Use Resume in the Rexrenew menu.");
     return "rex never answered";
   }
   log(`Rex answered after ${Math.round((Date.now() - started) / 1000)} s.`);
@@ -2202,7 +2400,7 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
     file,
     true,
     true,
-    false,
+    { automatic: true },
     {
       waitMs: REX_WAIT_ATTEMPTS * REX_WAIT_INTERVAL_MS,
       basePollMs: 100,
@@ -2226,16 +2424,242 @@ const autorestoreThisBoot = (boot: Date, log: (message: string) => void): string
   return "restored";
 };
 
-const main = (): void => {
+// Other public projects use the same old directory. Import only our known
+// state files and real checkpoint format, never another tool's symlinks.
+const migrateLegacy = (): void => {
+  const old = join(homedir(), ".local/state/rexurrect");
+  const runner = join(homedir(), ".local/bin/rexurrect-run");
+  const done = join(STATE_DIR, "migrated-v1");
+  if (existsSync(done) || !existsSync(runner) || !lstatSync(runner).isFile() ||
+      !readFileSync(runner, "utf8").includes("charlesrhoward/rexurrect") ||
+      !existsSync(old) || !lstatSync(old).isDirectory()) return;
+  const busy = () => ["restore.lock", "save.lock"].some(name => existsSync(join(old, name)));
+  if (busy()) throw new Error("A previous save or restore is locked. Retry after it finishes.");
+  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  const copy = (src: string, dst: string) => {
+    if (!lstatSync(src).isFile() || existsSync(dst)) return;
+    writeFileAtomic(dst, readFileSync(src, "utf8"));
+  };
+  const exclude = join(homedir(), ".config/rexurrect/exclude");
+  if (existsSync(exclude)) {
+    if (!lstatSync(exclude).isFile()) throw new Error("Review the legacy exclusions before upgrading. Expected a regular file.");
+    mkdirSync(dirname(EXCLUDE_FILE), { recursive: true, mode: 0o700 });
+    copy(exclude, EXCLUDE_FILE);
+  }
+  const records = new Set(["open-since-boot.json", "restore-record.json", "autorestored-boot.txt",
+    "autorestore-finished.json", "autorestore-started.json", "save-held.json"]);
+  for (const name of readdirSync(old)) {
+    const src = join(old, name);
+    if (!lstatSync(src).isFile()) continue;
+    if (name === "latest.json" || CHECKPOINT_FILE.test(name)) {
+      const saved = tryCheckpoint(src);
+      if (!saved) continue;
+      copy(src, datedPath(saved));
+      if (name === "latest.json") copy(src, LATEST);
+    } else if (records.has(name) || /^launch-[a-f0-9-]{36}\.result$/.test(name)) {
+      copy(src, join(STATE_DIR, name));
+    }
+  }
+  if (busy()) throw new Error("Legacy recovery is still running. Retry after it finishes.");
+  // Installer records success only once the new CLI and app are in place.
+};
+
+// Inspect live panes without writing a checkpoint or any restore receipts.
+const executable = (name: string): boolean => {
+  const files = name.startsWith("/") ? [name] : name.includes("/") ? [] :
+    (process.env.PATH ?? "").split(":").filter(dir => dir.startsWith("/")).map(dir => join(dir, name));
+  return files.some(file => {
+    try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; }
+  });
+};
+
+const readiness = () => {
+  const { panes, excluded } = inspectLive();
+  const { latest } = selectCheckpoints();
+  const saved = new Map(latest?.panes.map(p => [p.blockId, p]));
+  const held = !!loadSaveHeld();
+  const checkedAt = new Date().toISOString();
+  const items = panes.map(p => {
+    const record = saved.get(p.blockId);
+    const base = { blockId: p.blockId, session: p.sessionLabel, tab: tabName(p), program: p.program };
+    const result = (state: string, detail: string) => ({...base, state, detail});
+    if (!p.resume) return result("shell", "No agent running. Shell contents are not saved.");
+    if (!verifiedChat(p)) return result("review", p.source === "codex-guess" ?
+      "Give this Codex thread a unique title, then save again." :
+      p.source === "relaunch" ? "Only the launch command is known. Review it manually after reboot." :
+      "Reopen this conversation with an explicit session ID, then save again.");
+    if (hasControlChars(p.cwd) || p.resume.some(hasControlChars))
+      return result("blocked", "Remove control characters from the path or arguments.");
+    try {
+      accessSync(p.cwd, constants.X_OK);
+      if (!statSync(p.cwd).isDirectory()) throw new Error();
+    } catch { return result("blocked", "Reconnect the workspace or restore its folder, then recheck."); }
+    if (!executable(p.resume[0])) return result("blocked", "Make the program available on the background PATH, then recheck.");
+    if (!record || !sameLayout([record], [p]) || !latest || Date.parse(latest.savedAt) < bootTime().getTime())
+      return result("unsaved", "This conversation or its launch settings changed. Save now and recheck.");
+    if (Date.parse(latest.savedAt) > Date.now()) return result("blocked", "Check this Mac’s clock and save again.");
+    return result("ready", "Saved ID matches the live pane. Program and folder are accessible.");
+  });
+  const ready = items.filter(i => i.state === "ready").length;
+  const review = items.filter(i => i.state !== "ready" && i.state !== "shell").length;
+  return { checkedAt, savedAt: latest?.savedAt, held, excluded, ready, review, items };
+};
+
+// Search titles and identifiers across dates, never return raw command lines.
+const searchHistory = (query: string) => {
+  const terms = query.toLowerCase().trim().split(/\s+/);
+  if (!terms[0]) throw new Error("Enter a project, tab, program or conversation ID.");
+  const dates: {file:string; savedAt:string; name?:string}[] = [...checkpointHistory(), ...pinnedHistory()];
+  return dates.sort((a,b) => Date.parse(b.savedAt) - Date.parse(a.savedAt)).flatMap(entry => {
+    const saved = tryCheckpoint(entry.file);
+    if (!saved) return [];
+    const matches = saved.panes.filter(p => {
+      const haystack = [entry.name, saved.savedAt, p.sessionLabel, p.windowLabel, p.title, p.cwd,
+        p.program, p.blockId, conversationId(p.resume ?? [])].join("\n").toLowerCase();
+      return terms.every(term => haystack.includes(term));
+    });
+    if (!matches.length) return [];
+    return [{...entry, session: matches[0].sessionLabel, tab: tabName(matches[0]), program: matches[0].program,
+      blocks: matches.map(p => p.blockId)}];
+  });
+};
+
+// No session names, commands, user directories or conversation IDs travel to other Macs.
+const HEALTH = join(STATE_DIR, "health.json");
+const heartbeat = (failed: boolean) => {
+  const saved = tryCheckpoint(LATEST);
+  const report = { version: 1, checkedAt: new Date().toISOString(), savedAt: saved?.savedAt ?? null,
+    failed, held: !!loadSaveHeld(), panes: saved?.panes.length ?? 0,
+    verified: saved?.panes.filter(verifiedChat).length ?? 0,
+    review: saved?.panes.filter(p => p.resume && !verifiedChat(p)).length ?? 0 };
+  writeFileAtomic(HEALTH, JSON.stringify(report));
+};
+
+const readHealth = (file: string) => {
+  const stat = lstatSync(file);
+  if (!stat.isFile() || stat.size > 2048) throw new Error("Invalid health report");
+  const data = JSON.parse(readFileSync(file, "utf8"));
+  if (!object(data) || data.version !== 1 || !nonempty(data.checkedAt) || !Number.isFinite(Date.parse(data.checkedAt)) ||
+      !(data.savedAt === null || nonempty(data.savedAt) && Number.isFinite(Date.parse(data.savedAt))) ||
+      typeof data.failed !== "boolean" || typeof data.held !== "boolean" ||
+      ![data.panes,data.verified,data.review].every(n => typeof n === "number" && Number.isSafeInteger(n) && n >= 0))
+    throw new Error("Invalid health report");
+  const age = Date.now() - Date.parse(data.checkedAt);
+  return { checkedAt: data.checkedAt, savedAt: data.savedAt, panes: data.panes, verified: data.verified, review: data.review,
+    state: data.held ? "Held" : data.failed ? "Save failed" : age < -60000 ? "Check clock" :
+      age > 35 * 60000 ? "Stale" : !data.savedAt ? "No checkpoint" : data.review ? "Review" : "Current" };
+};
+
+const hostCall = (label: string, args: string[]) => new Promise<string>((resolve, reject) => {
+  execFile("rex", ["--autostart=false", "-S", label, "--timeout", "6s", ...args],
+    { encoding: "utf8", timeout: 8000, maxBuffer: 1024 * 1024 }, (err, stdout) => err ? reject(err) : resolve(stdout));
+});
+
+const fleet = async (requested: string[]) => {
+  const catalog = JSON.parse(rex("hosts", "--json") || "null");
+  if (!Array.isArray(catalog?.hosts)) throw new Error("Cannot list connected hosts. Open Rex and refresh.");
+  const labels = [...new Set<string>(catalog.hosts.map((h: any) => h?.host?.label).filter((label: unknown) =>
+    nonempty(label) && (!requested.length || requested.includes(label)) && !hasControlChars(label) && !label.startsWith("-") && !label.includes(":")))];
+  if (requested.some(x => !labels.includes(x))) throw new Error("Choose an exact Rex host label.");
+  const local = { label: "This Mac", local: true };
+  const rows: any[] = [];
+  try { rows.push({ ...local, ...readHealth(HEALTH) }); }
+  catch { rows.push({...local, state: "No report"}); }
+  // Reading a small status file through Rex avoids starting a remote shell.
+  const inspect = async (label: string) => {
+    const base = {label, local: false};
+    let sessions: unknown[];
+    try {
+      sessions = JSON.parse(await hostCall(label, ["ls", "--json"])).sessions;
+      if (!Array.isArray(sessions)) throw new Error();
+    } catch { return {...base, state: "Unreachable"}; }
+    const online = {...base, sessions: sessions.length};
+    const dir = mkdtempSync(join(tmpdir(), "rexrenew-health-"));
+    try {
+      const file = join(dir, "report.json");
+      const first = sessions[0];
+      const target = object(first) && nonempty(first.session_id) ? ["-s", first.session_id] : [];
+      await hostCall(label, ["cp", ...target, ":.local/state/rexrenew/health.json", file]);
+      return {...online, ...readHealth(file)};
+    } catch { return {...online, state: "No report"}; }
+    finally { rmSync(dir, {recursive: true, force:true}); }
+  };
+  for (let i=0; i<labels.length; i+=6) rows.push(...await Promise.all(labels.slice(i,i+6).map(inspect)));
+  return rows;
+};
+
+const main = async (): Promise<void> => {
   const [command = "save", ...rest] = process.argv.slice(2);
   if (command === "--check-runtime") return;
   const apply = rest.includes("--apply");
   const json = rest.includes("--json");
   const file = rest.find((arg) => !arg.startsWith("--"));
-  if (command === "save") return save(rest.includes("--force"));
+  process.umask(0o077);
+  if (existsSync(STATE_DIR)) {
+    if (!lstatSync(STATE_DIR).isDirectory()) throw new Error("Expected a private Rexrenew state directory.");
+    if ((statSync(STATE_DIR).mode & 0o077) !== 0) chmodSync(STATE_DIR, 0o700);
+  }
+  if (command === "--import-legacy") return migrateLegacy();
+  if (command === "pin" || command === "unpin") {
+    const args = rest.filter(arg => arg !== "--json");
+    if (!args[0] || args.length > (command === "pin" ? 2 : 1)) throw new Error("Usage: rexrenew pin NAME [FILE] or rexrenew unpin NAME");
+    if (command === "unpin") {
+      unlinkSync(pinFile(args[0]));
+      return console.log(json ? JSON.stringify({ name: args[0] }) : "Unpinned " + args[0]);
+    }
+    const saved = pin(args[0], args[1]);
+    return console.log(json ? JSON.stringify(saved) : saved.file);
+  }
+  if (command === "check") {
+    const result = readiness();
+    if (json) return console.log(JSON.stringify(result));
+    console.log(result.ready, "ready,", result.review, "need attention,", result.excluded, "excluded");
+    if (result.held) console.log("Save held. Inspect the latest checkpoint before restarting.");
+    for (const i of result.items) console.log(i.state, sanitizeForTerminal(i.session + " / " + i.tab + " · " + i.program), i.detail);
+    return;
+  }
+  if (command === "search") {
+    const hits = searchHistory(rest.filter(x => x !== "--json").join(" "));
+    if (json) return console.log(JSON.stringify(hits));
+    for (const hit of hits) console.log(hit.savedAt, sanitizeForTerminal(hit.session + " / " + hit.tab), hit.blocks.length, "matched", sanitizeForTerminal(hit.file));
+    return;
+  }
+  if (command === "hosts") {
+    const options = rest.filter(x => x !== "--json");
+    if (options.some(x => !x.startsWith("--host="))) throw new Error("Use hosts [--host=LABEL] [--json].");
+    const rows = await fleet(options.map(x => x.slice(7)));
+    if (json) return console.log(JSON.stringify(rows));
+    return console.table(rows);
+  }
+  if (command === "save") {
+    try { save(rest.includes("--force")); }
+    catch (error) {
+      if (!lockIsLive(SAVE_LOCK)) { try { heartbeat(true); } catch {} }
+      throw error;
+    }
+    return heartbeat(false);
+  }
   if (command === "show") return show(file);
+  if (command === "checkpoints") {
+    const entries = rest.includes("--pinned") ? pinnedHistory() : checkpointHistory();
+    if (json) return console.log(JSON.stringify(entries));
+    for (const entry of entries) console.log(`${entry.savedAt}  ${entry.panes} panes  ${entry.file}`);
+    return;
+  }
   if (command === "restore") {
-    const result = restore(file ?? defaultRestoreFile(), apply, false, rest.includes("--reopen-closed"));
+    const values = (key: string) => rest.filter(arg => arg.startsWith(key + "=")).map(arg => arg.slice(key.length + 1));
+    const blocks = values("--block");
+    const times = values("--saved-at");
+    const pins = values("--pin");
+    if (rest.some(arg => arg.startsWith("--") && !["--apply", "--json", "--reopen-closed", "--include-shells"].includes(arg)
+        && !/^--(block|saved-at|pin)=/.test(arg)) || times.length > 1 || pins.length + rest.filter(arg => !arg.startsWith("--")).length > 1)
+      throw new Error("Invalid restore options. Use one checkpoint and repeat --block=ID for selected panes.");
+    const result = restore(pins.length ? pinFile(pins[0]) : file ?? defaultRestoreFile(), apply, false, {
+      blocks: blocks.length ? new Set(blocks) : undefined,
+      expectedTime: times[0],
+      reopenClosed: rest.includes("--reopen-closed"),
+      includeShells: json && rest.includes("--include-shells"),
+    });
     if (!result) return;
     if (hasFailures(result)) process.exitCode = 1;
     return json ? console.log(JSON.stringify(result)) : printRestore(result);
@@ -2246,16 +2670,14 @@ const main = (): void => {
     const result = status();
     return console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
   }
-  console.log("Usage: rexurrect save [--force] | show [FILE] | restore [FILE] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore | version | update");
+  console.log("Usage: rexrenew check | search QUERY | hosts | save [--force] | show [FILE] | checkpoints [--pinned] [--json] | pin NAME [FILE] | unpin NAME | restore [FILE|--pin=NAME] [--block=ID] [--apply] [--reopen-closed] [--json] | status [--json] | autorestore | version | update");
   console.log("A restore without --apply types nothing, but records which conversations are open (open-since-boot.json).");
   process.exitCode = 1;
 };
 
-try {
-  main();
-} catch (error) {
+main().catch(error => {
   const message = error instanceof Error ? error.message : String(error);
   if (process.argv.includes("--json")) console.log(JSON.stringify({ error: message }));
   else console.error(message);
   process.exitCode = 1;
-}
+});
