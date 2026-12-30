@@ -1,0 +1,103 @@
+name: CI
+
+# Everything here runs in throwaway home directories with the login services stubbed.
+# The job names are the status checks that .github/rulesets/main.json requires: rename both together.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  node:
+    name: Node tests (Node ${{ matrix.node }})
+    runs-on: macos-26
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.18.0 is the oldest Node the CLI runs on without flags; 24 is what the Macs run.
+        node: ["22.18.0", "24"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --version
+      - run: node --test tests/*.test.mjs
+
+  installer:
+    name: Installer tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The upgrade keeps the legacy bundle location on macOS 26 and later and replaces it before that.
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # tests/install.zsh clones this checkout and pulls into the clone, which needs a branch.
+      - run: git switch -c ci-run
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # The installed runner script looks for Node in Homebrew and /usr/local, not in PATH.
+      - name: Tool versions
+        run: |
+          sw_vers -productVersion
+          for node in "$(command -v node)" /opt/homebrew/bin/node /usr/local/bin/node; do
+            [ -x "$node" ] && echo "$node $("$node" --version)"
+          done
+          swiftc --version
+      - run: tests/install.zsh
+      - run: tests/upgrade.zsh
+
+  app:
+    name: Native app tests
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: tests/session-outline.zsh
+      - run: tests/render.zsh
+
+  image:
+    name: Disk image
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      NODE_VERSION: "24.13.1"
+      NODE_ARM64_SHA256: 8c039d59f2fec6195e4281ad5b0d02b9a940897b4df7b849c6fb48be6787bba6
+      NODE_X64_SHA256: 527f0578d9812e7dfa225121bda0b1546a6a0e4b5f556295fc8299c272de5fbf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # The image bundles a universal Node. Join the two official builds; the image is tested here and never uploaded.
+      - name: Universal Node runtime
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/node"
+          mkdir -p "$work" && cd "$work"
+          for arch in arm64 x64; do
+            curl -fsSLO "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-darwin-$arch.tar.gz"
+          done
+          echo "$NODE_ARM64_SHA256  node-v$NODE_VERSION-darwin-arm64.tar.gz" | shasum -a 256 -c -
+          echo "$NODE_X64_SHA256  node-v$NODE_VERSION-darwin-x64.tar.gz" | shasum -a 256 -c -
+          for arch in arm64 x64; do tar -xzf "node-v$NODE_VERSION-darwin-$arch.tar.gz"; done
+          lipo -create "node-v$NODE_VERSION-darwin-arm64/bin/node" "node-v$NODE_VERSION-darwin-x64/bin/node" -output node
+          codesign --force -s - node
+          echo "REXRENEW_NODE=$work/node" >> "$GITHUB_ENV"
+          echo "REXRENEW_NODE_LICENSE=$work/node-v$NODE_VERSION-darwin-arm64/LICENSE" >> "$GITHUB_ENV"
+      - run: distribution/build.zsh
+      - run: tests/package.zsh
