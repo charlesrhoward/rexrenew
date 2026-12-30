@@ -1043,6 +1043,7 @@ test("pins survive history loss and never change the latest save", t => {
   assert.equal(s.run({}, "pin", "Working set").code, 1);
   assert.equal(s.run({}, "pin", "../bad").code, 1);
   assert.equal(s.run({}, "unpin", "../latest").code, 1);
+  assert.match(s.run({}, "unpin", "Missing").error, /No pin named Missing/);
   assert.equal(s.run({}, "checkpoints", "--json").json.length, 1);
   rmSync(join(s.state, dated)); rmSync(join(s.state, "latest.json"));
   assert.deepEqual(s.run({}, "checkpoints", "--pinned", "--json").json.map(p => p.name), ["Working set"]);
