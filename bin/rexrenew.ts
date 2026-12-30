@@ -2535,14 +2535,35 @@ const heartbeat = (failed: boolean) => {
   writeFileAtomic(HEALTH, JSON.stringify(report));
 };
 
-const readHealth = (file: string) => {
+/** What a host's health.json says, plus the state derived from it. */
+interface HealthReport {
+  checkedAt: string;
+  savedAt: string | null;
+  panes: number;
+  verified: number;
+  review: number;
+  state: string;
+}
+
+/** One row of `rexrenew hosts`. The app's HostSummary decodes these same fields. */
+interface HostReport extends Partial<HealthReport> {
+  label: string;
+  local: boolean;
+  state: string;
+  sessions?: number;
+}
+
+const paneCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const readHealth = (file: string): HealthReport => {
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.size > 2048) throw new Error("Invalid health report");
   const data = JSON.parse(readFileSync(file, "utf8"));
   if (!object(data) || data.version !== 1 || !nonempty(data.checkedAt) || !Number.isFinite(Date.parse(data.checkedAt)) ||
       !(data.savedAt === null || nonempty(data.savedAt) && Number.isFinite(Date.parse(data.savedAt))) ||
       typeof data.failed !== "boolean" || typeof data.held !== "boolean" ||
-      ![data.panes,data.verified,data.review].every(n => typeof n === "number" && Number.isSafeInteger(n) && n >= 0))
+      !paneCount(data.panes) || !paneCount(data.verified) || !paneCount(data.review))
     throw new Error("Invalid health report");
   const age = Date.now() - Date.parse(data.checkedAt);
   return { checkedAt: data.checkedAt, savedAt: data.savedAt, panes: data.panes, verified: data.verified, review: data.review,
@@ -2555,18 +2576,21 @@ const hostCall = (label: string, args: string[]) => new Promise<string>((resolve
     { encoding: "utf8", timeout: 8000, maxBuffer: 1024 * 1024 }, (err, stdout) => err ? reject(err) : resolve(stdout));
 });
 
-const fleet = async (requested: string[]) => {
-  const catalog = JSON.parse(rex("hosts", "--json") || "null");
-  if (!Array.isArray(catalog?.hosts)) throw new Error("Cannot list connected hosts. Open Rex and refresh.");
-  const labels = [...new Set<string>(catalog.hosts.map((h: any) => h?.host?.label).filter((label: unknown) =>
-    nonempty(label) && (!requested.length || requested.includes(label)) && !hasControlChars(label) && !label.startsWith("-") && !label.includes(":")))];
+const fleet = async (requested: string[]): Promise<HostReport[]> => {
+  const catalog: unknown = JSON.parse(rex("hosts", "--json") || "null");
+  if (!object(catalog) || !Array.isArray(catalog.hosts)) throw new Error("Cannot list connected hosts. Open Rex and refresh.");
+  const hosts: unknown[] = catalog.hosts;
+  const hostLabel = (entry: unknown): unknown => object(entry) && object(entry.host) ? entry.host.label : undefined;
+  const usable = (label: unknown): label is string =>
+    nonempty(label) && (!requested.length || requested.includes(label)) && !hasControlChars(label) && !label.startsWith("-") && !label.includes(":");
+  const labels = [...new Set(hosts.map(hostLabel).filter(usable))];
   if (requested.some(x => !labels.includes(x))) throw new Error("Choose an exact Rex host label.");
   const local = { label: "This Mac", local: true };
-  const rows: any[] = [];
+  const rows: HostReport[] = [];
   try { rows.push({ ...local, ...readHealth(HEALTH) }); }
   catch { rows.push({...local, state: "No report"}); }
   // Reading a small status file through Rex avoids starting a remote shell.
-  const inspect = async (label: string) => {
+  const inspect = async (label: string): Promise<HostReport> => {
     const base = {label, local: false};
     let sessions: unknown[];
     try {
@@ -2604,7 +2628,12 @@ const main = async (): Promise<void> => {
     const args = rest.filter(arg => arg !== "--json");
     if (!args[0] || args.length > (command === "pin" ? 2 : 1)) throw new Error("Usage: rexrenew pin NAME [FILE] or rexrenew unpin NAME");
     if (command === "unpin") {
-      unlinkSync(pinFile(args[0]));
+      try {
+        unlinkSync(pinFile(args[0]));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("No pin named " + args[0]);
+        throw error;
+      }
       return console.log(json ? JSON.stringify({ name: args[0] }) : "Unpinned " + args[0]);
     }
     const saved = pin(args[0], args[1]);
