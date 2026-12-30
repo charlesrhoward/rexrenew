@@ -144,6 +144,8 @@ On macOS, `tests/session-outline.zsh` checks grouping, search and selection agai
 
 Run `tests/render.zsh` on a logged-in Mac to render all four SwiftUI sections using synthetic fixtures. Build an internal disk image with `distribution/build.zsh` on a Mac with a universal Node binary and matching license. Override the defaults with `REXRENEW_NODE` and `REXRENEW_NODE_LICENSE`. Run `tests/package.zsh` to mount the image and exercise offline install, conflict checks, rollback, uninstall and data preservation in a throwaway home. The package test stubs the OS login service and the final GUI launch.
 
+Every pull request and every push to `main` runs these checks on GitHub's macOS runners (`.github/workflows/ci.yml`). `main` takes changes only through a pull request whose Node and installer checks pass; the rule is kept in `.github/rulesets/main.json`. After editing that file, apply it with `gh api -X PUT repos/charlesrhoward/rexrenew/rulesets/ID --input .github/rulesets/main.json` (`gh api repos/charlesrhoward/rexrenew/rulesets` lists the ID; use `-X POST` and no ID to create it).
+
 The menu bar uses a 36 × 36 PNG to avoid macOS rendering errors with the SVG mask. After editing the SVG, regenerate the PNG with `rsvg-convert -w 36 -h 36 -o icons/MenuBarIcon.png icons/MenuBarIcon.svg`.
 
 ## How it works
