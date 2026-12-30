@@ -34,7 +34,7 @@
  * can't replace the layout you want back. With no reboot since, it uses latest.
  *
  * Where each resume command comes from:
- *   rex          Rex's own resume record (Claude, Kimi). Rex may relaunch these
+ *   rex          Rex's own resume record (Claude, Kimi: `kimi -r session_<id>`). Rex may relaunch these
  *                itself after a restart; restore skips a pane already running it.
  *   claude-file  No Rex record (Claude started before Rex's hook was installed): the
  *                conversation id from Claude's own ~/.claude/sessions/<pid>.json.
@@ -1468,18 +1468,24 @@ const createdTab = (raw: string, newSession: boolean) => {
 
 /** The conversation a resume command opens: `claude --resume <id>` or `codex resume <id>`. */
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Kimi names its sessions `session_<uuid>` and takes that whole name after -r, -S or --session. */
+const KIMI_SESSION_ID = /^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isKimi = (command: string[]): boolean => basename(command[0] ?? "") === "kimi";
 
 /**
  * The conversation a command line opens: `claude --resume <id>`, `--resume=<id>`, `-r <id>`,
- * `codex resume [flags] <id>`. Only a real conversation id (a UUID) counts.
+ * `codex resume [flags] <id>`, `kimi -r session_<id>`. Only a real conversation id counts:
+ * a UUID, or for Kimi its session name.
  */
 const conversationId = (command: string[]): string | undefined => {
   const agent = explicitAgent("", command);
   if (agent) return agent.name === "opencode" ? agent.id : agent.id?.toLowerCase();
+  const kimi = isKimi(command);
+  const isId = (value: string): boolean => CONVERSATION_ID.test(value) || (kimi && KIMI_SESSION_ID.test(value));
   for (let index = 0; index < command.length; index++) {
     const arg = command[index];
     const inline = arg.match(/^(?:--(?:resume|session-id|session|conversation)|-[rS])=(.+)$/)?.[1];
-    if (inline && CONVERSATION_ID.test(inline)) return inline.toLowerCase();
+    if (inline && isId(inline)) return inline.toLowerCase();
     if (!["--resume", "-r", "resume", "--session-id", "--session", "-S", "--conversation"].includes(arg)) continue;
     // The id is the next argument that isn't a flag; flags may come first (codex resume --x <id>).
     for (let j = index + 1; j < command.length; j++) {
@@ -1489,7 +1495,7 @@ const conversationId = (command: string[]): string | undefined => {
         j++;
         continue;
       }
-      if (CONVERSATION_ID.test(next)) return next.toLowerCase();
+      if (isId(next)) return next.toLowerCase();
       if (!next.startsWith("-")) break;
     }
   }
@@ -1520,6 +1526,14 @@ const openConversation = (foreground: NonNullable<RexProcess["foreground"]>, pro
   if (isAntigravity(program, foreground)) {
     const active = antigravityConversation(foreground.pid);
     if (active) return active;
+  }
+  if (program === "kimi") {
+    // Kimi started without a session, or switched to another one since, shows no id or the
+    // old one in ps. Rex's selected resume record names the session it has open now.
+    const chosen = callBlock<{ records: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")
+      ?.records.find(record => record.chosen);
+    const id = chosen && isKimi(chosen.command) ? conversationId(chosen.command) : undefined;
+    if (id) return id;
   }
   if (Object.hasOwn(agentFlags, program) || ["node", "bun"].includes(program)) {
     const chosen = callBlock<{ records: RexResumeRecord[] }>(sessionId, blockId, "program_resume_records")?.records.find(r => r.chosen);

@@ -12,6 +12,7 @@ const newBlock = "block:10000000-0000-4000-8000-000000000003";
 const lost = "block:10000000-0000-4000-8000-000000000004";
 const current = "10000000-0000-4000-8000-000000000005";
 const previous = "10000000-0000-4000-8000-000000000006";
+const kimiSession = `session_${current}`;
 const boot = Math.floor(Date.now() / 1000) - 180;
 const pane = { sessionId, blockId, sessionLabel: "Work", windowLabel: "Tab", windowId: "win", cwd: "/tmp",
   title: "Current task", program: "codex", source: "codex-title", resume: ["codex", "resume", current] };
@@ -829,19 +830,38 @@ test("pwd null falls back to home, empty pwd is rejected, and empty ps output fa
   assert.match(badPwd.error, /last checkpoint stands/);
 });
 
-test("Kimi -S and --session flags prevent duplicate restores", (t) => {
+test("Kimi -r, -S and --session flags prevent duplicate restores", (t) => {
   for (const resume of [
+    ["kimi", "-r", kimiSession],
+    ["kimi", "-S", kimiSession],
+    ["kimi", "--session", kimiSession],
+    ["kimi", `--session=${kimiSession}`],
+    ["kimi", `-S=${kimiSession}`],
     ["kimi", "-S", current],
-    ["kimi", "--session", current],
-    ["kimi", `--session=${current}`],
-    ["kimi", `-S=${current}`],
   ]) {
     const s = sandbox(t, [{ ...pane, blockId: lost, program: "kimi", source: "rex", resume }]);
-    const fixture = { program: "kimi", exact: ["kimi", "-S", current] };
+    const fixture = { program: "kimi", exact: ["kimi", "-S", resume.includes(current) ? current : kimiSession] };
     assert.match(s.restore(fixture).json.items[0].detail, /already open/);
     assert.equal(s.restore(fixture, "--apply").code, 0);
     assert.deepEqual(s.calls(), []);
   }
+});
+
+test("a Kimi session name is a verified conversation: login restore resumes it, and Rex's record shows it open", (t) => {
+  const saved = { ...pane, blockId: lost, program: "kimi", source: "rex", resume: ["kimi", "-r", kimiSession] };
+  const atLogin = sandbox(t, [saved]);
+  assert.equal(atLogin.restore().json.items[0].requiresReview, false);
+  assert.equal(atLogin.status().reviewNeeded, 0);
+  assert.equal(atLogin.run({}, "autorestore").code, 0);
+  assert.ok(atLogin.calls().some((call) => call.at(-1).includes(`kimi -r ${kimiSession}`)));
+
+  // Kimi started without a session shows no id in ps; only Rex's record names the open one.
+  const stillOpen = sandbox(t, [saved]);
+  const fixture = { program: "kimi", exact: ["kimi", "--auto"], records: [{ chosen: true, command: ["kimi", "-r", kimiSession] }] };
+  assert.match(stillOpen.restore(fixture).json.items[0].detail, /already open/);
+  // Only Kimi names sessions this way; the same text after another program's flag proves nothing.
+  const other = sandbox(t, [{ ...saved, program: "vim", resume: ["vim", "-r", kimiSession] }]);
+  assert.equal(other.restore().json.items[0].requiresReview, true);
 });
 
 test("dash-prefixed window and session labels never break rex new or window new flag parsing", (t) => {
